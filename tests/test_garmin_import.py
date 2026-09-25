@@ -246,6 +246,92 @@ def test_import_response_flags_agree_with_its_own_nulled_fields(db):
 
 
 # --------------------------------------------------------------------------
+# placeholder zeros normalise to None at write time, not just at display
+# --------------------------------------------------------------------------
+
+
+def test_a_placeholder_zero_measurement_normalises_to_none():
+    """A Garmin summary or manual entry writes 0 for a channel it did not
+    record. Stored as 0.0 rather than folded, a re-sync of the same ride with
+    a thinner payload would overwrite a real measurement — the null-preserving
+    merge only protects a stored value from an incoming None."""
+    row, reason = normalize_activity(
+        {
+            **RIDE,
+            "duration": 0,
+            "movingDuration": 0,
+            "avgPower": 0,
+            "normPower": 0,
+            "averageHR": 0,
+            "maxHR": 0,
+            "maxPower": 0,
+        }
+    )
+    assert reason is None
+    assert row["duration_s"] is None
+    assert row["moving_duration_s"] is None
+    assert row["avg_power"] is None
+    assert row["normalized_power"] is None
+    assert row["avg_hr"] is None
+    assert row["max_hr"] is None
+    assert row["max_power"] is None
+
+
+def test_a_negative_measurement_normalises_to_none():
+    row, reason = normalize_activity({**RIDE, "duration": -50, "avgPower": -1, "averageHR": -1})
+    assert reason is None
+    assert row["duration_s"] is None
+    assert row["avg_power"] is None
+    assert row["avg_hr"] is None
+
+
+def test_a_measurement_of_one_survives_normalisation():
+    """Just outside the guard: 1 is a real, if tiny, measurement."""
+    row, reason = normalize_activity({**RIDE, "duration": 1, "avgPower": 1, "averageHR": 1})
+    assert reason is None
+    assert row["duration_s"] == 1.0
+    assert row["avg_power"] == 1.0
+    assert row["avg_hr"] == 1
+
+
+def test_a_zero_distance_elevation_and_calories_stay_raw():
+    """The deliberate boundary: these three can be a real trainer datum, so
+    the placeholder fold does not touch them."""
+    row, reason = normalize_activity({**RIDE, "distance": 0, "elevationGain": 0, "calories": 0})
+    assert reason is None
+    assert row["distance_m"] == 0.0
+    assert row["elevation_gain_m"] == 0.0
+    assert row["calories"] == 0.0
+
+
+def test_a_zero_lap_measurement_normalises_to_none_and_one_survives():
+    zero_row = normalize_lap({"duration": 0, "averagePower": 0, "averageHR": 0}, 1)
+    assert zero_row["duration_s"] is None
+    assert zero_row["avg_power"] is None
+    assert zero_row["avg_hr"] is None
+
+    one_row = normalize_lap({"duration": 1, "averagePower": 1, "averageHR": 1}, 1)
+    assert one_row["duration_s"] == 1.0
+    assert one_row["avg_power"] == 1.0
+    assert one_row["avg_hr"] == 1
+
+    cadence_row = normalize_lap({"avgCadence": 0}, 1)
+    assert cadence_row["avg_cadence"] == 0.0
+
+
+def test_number_is_called_from_exactly_the_two_guarded_sites():
+    """`_number` is called from exactly two places in this module — both
+    exercised above (and by the boundary tests below) without a raw
+    `_NotFiniteNumber` or `OverflowError` escaping either one."""
+    import inspect
+
+    from cycling_mcp import garmin_import
+
+    source = inspect.getsource(garmin_import)
+    assert source.count("_number(") == 3  # the def, plus its two call sites
+
+
+# --------------------------------------------------------------------------
 # sport families
 # --------------------------------------------------------------------------
 

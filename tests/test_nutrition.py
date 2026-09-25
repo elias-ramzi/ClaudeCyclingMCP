@@ -106,6 +106,55 @@ def test_cost_per_100g_is_derived_from_the_package_not_stored(base):
     assert stored["cost_per_100g"] == pytest.approx(0.60)
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("fiber_100g", False), ("default_portion_g", True), ("package_price", True)],
+)
+def test_a_bool_macro_is_a_per_item_rejection_naming_the_field(field, value):
+    """add_ingredients items are untyped dicts, so a spreadsheet paste's bool
+    survives intact; float(False)/float(True) would otherwise silently store
+    0/1 instead of being refused."""
+    result = nutrition.add_ingredients([{**SKYR, "name": "Bool probe", field: value}])
+    assert result["inserted"] == 0
+    assert result["rejected"] == 1
+    assert field in result["rejections"][0]["reason"]
+
+
+def test_three_false_macros_do_not_insert_a_zero_row():
+    result = nutrition.add_ingredients(
+        [
+            {
+                "name": "All false",
+                "kcal_100g": False,
+                "protein_100g": False,
+                "fiber_100g": False,
+            }
+        ]
+    )
+    assert result["inserted"] == 0
+    assert result["rejected"] == 1
+    assert nutrition.search_ingredients("All false")["exact_matches"] == 0
+
+
+def test_a_real_float_macro_still_stores():
+    """Just outside the bool guard: a genuine 1.0 stores and portions still
+    resolve against it."""
+    result = nutrition.add_ingredients([{**SKYR, "name": "Float probe", "default_portion_g": 1.0}])
+    assert result["inserted"] == 1
+    logged = nutrition.log_food(
+        [{"ingredient": "Float probe", "portions": 2}], log_date="2026-08-24"
+    )
+    assert logged["entries"][0]["grams"] == 2.0
+
+
+def test_number_refuses_nan_as_a_nutrition_error():
+    """The per-item add_ingredients loop catches NutritionError, not a bare
+    ValueError, so this must stay a NutritionError after the rebuild onto
+    training.real_number."""
+    with pytest.raises(nutrition.NutritionError, match="kcal_100g"):
+        nutrition._number("nan", "kcal_100g")
+
+
 def test_a_raw_ingredient_warns_about_the_weight_it_will_be_logged_at():
     result = nutrition.add_ingredients([RAW_RICE])
     assert any("cooked starch" in warning for warning in result["warnings"])
@@ -409,6 +458,17 @@ def test_edit_log_entry_clear_note_nulls_it(base):
     result = nutrition.edit_log_entry(entry_id, clear=["note"])
     assert result["cleared_fields"] == ["note"]
     assert result["entry"]["note"] is None
+
+
+def test_edit_log_entry_clear_emits_the_shared_cleared_note(base):
+    logged = nutrition.log_food(
+        [{"ingredient": "skyr", "grams": 200, "note": "weighed after draining"}],
+        log_date="2026-08-24",
+    )
+    entry_id = logged["entries"][0]["id"]
+    result = nutrition.edit_log_entry(entry_id, clear=["note"])
+    assert result["cleared_fields"] == ["note"]
+    assert "cleared_note" in result
 
 
 def test_edit_log_entry_value_and_clear_of_note_raises_the_shared_refusal(base):
@@ -905,6 +965,70 @@ def test_an_exercise_override_at_the_limit_is_accepted_by_the_shared_validation(
     # where a stored kcal target's separate 12000 cap does not also collide.
     result = nutrition.suggest_targets(date_str="2026-08-24", exercise_kcal_override=15000.0)
     assert result["days"][0]["working"]["exercise_kcal"] == 15000
+
+
+def test_confirm_targets_over_many_days_builds_one_history(athlete, monkeypatch):
+    """`confirm_targets` used to call `_suggest_one_for` per item, each doing
+    its own weight/training/goal query set. It now builds one `_RangeHistory`
+    for the whole call."""
+    calls: list[tuple] = []
+    original = nutrition._RangeHistory
+
+    class CountingHistory(original):  # type: ignore[misc, valid-type]
+        def __init__(self, *args, **kwargs):
+            calls.append(args)
+            super().__init__(*args, **kwargs)
+
+    # Seeded so the five days are not five identical rest days: a planned ride
+    # on the 25th, a race on the 28th (so the 27th is its eve).
+    coach.save_planned_workouts([{"spec": LONG_RIDE, "scheduled_date": "2026-08-25"}])
+    coach.add_event(name="Parity race", event_date="2026-08-28", priority="A")
+
+    # Computed before the counting class goes in: `suggest_targets` builds a
+    # `_RangeHistory` too, and these calls must not count against confirm's one.
+    dates = ["2026-08-24", "2026-08-25", "2026-08-26", "2026-08-27", "2026-08-28"]
+    expected = {
+        day: nutrition.suggest_targets(date_str=day)["days"][0]["suggested"] for day in dates
+    }
+    monkeypatch.setattr(nutrition, "_RangeHistory", CountingHistory)
+
+    result = nutrition.confirm_targets(days=[{"date": day} for day in dates])
+    assert len(calls) == 1
+    assert result["stored"] == 5
+    assert result["rejected"] == 0
+
+    # Parity against `suggest_targets`, an independent path — a comparison with
+    # single-date `confirm_targets` would share this very `_RangeHistory` code.
+    day_types = set()
+    for day in dates:
+        matching = next(t for t in result["targets"] if t["target_date"] == day)
+        assert matching["kcal"] == expected[day]["kcal"]
+        assert matching["protein_g"] == expected[day]["protein_g"]
+        assert matching["fiber_g"] == expected[day]["fiber_g"]
+        day_types.add(matching["day_type"])
+    assert {"rest", "race_eve", "race"} <= day_types
+
+
+def test_confirm_targets_rejects_a_malformed_date_per_item_and_files_the_rest(athlete):
+    """A malformed date has to be rejected per item, not abort the whole
+    call — `_RangeHistory` cannot be built until every date is known, so a
+    bad one is parsed and rejected in its own pass, before the range."""
+    result = nutrition.confirm_targets(days=[{"date": "not-a-date"}, {"date": "2026-08-24"}])
+    assert result["stored"] == 1
+    assert result["rejected"] == 1
+    assert result["rejections"][0]["index"] == 0
+    assert result["targets"][0]["target_date"] == "2026-08-24"
+
+
+def test_confirm_targets_rejects_the_last_representable_date_per_item(athlete):
+    """`_RangeHistory` needs the day after the range's last date (for the
+    event lookahead), so date.max can be parsed but not ranged over — that
+    has to reject the one item, not blow up building history for the rest."""
+    result = nutrition.confirm_targets(days=[{"date": "9999-12-31"}, {"date": "2026-08-24"}])
+    assert result["stored"] == 1
+    assert result["rejections"][0]["index"] == 0
+    assert "9999-12-31" in result["rejections"][0]["reason"]
+    assert result["targets"][0]["target_date"] == "2026-08-24"
 
 
 # --- (2) a goal resolves for the date it is asked about, not the latest one ---
@@ -1449,6 +1573,44 @@ def test_log_meal_override_of_grams_zero_and_portions_zero_together_still_omits(
     assert result["logged"] == 1
 
 
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"grams": "0", "portions": "0"},
+        {"grams": 0.0, "portions": "0"},
+        {"grams": "0", "portions": 0},
+    ],
+)
+def test_log_meal_override_string_zeros_in_either_slot_still_omit(base, override):
+    """A model writes '0' as a string as often as a literal 0 in an untyped
+    override dict; the raw-value comparison used to refuse these as a
+    contradiction under allow_zero while `{"grams": "0"}` alone was accepted."""
+    nutrition.save_meal(
+        "Petit-dej", [{"ingredient": "skyr", "grams": 200}, {"ingredient": "Cruesli", "grams": 50}]
+    )
+    result = nutrition.log_meal(
+        "Petit-dej",
+        log_date="2026-08-24",
+        overrides=[{"ingredient": "Cruesli", **override}],
+    )
+    assert result["omitted"] == ["Cruesli"]
+    assert result["logged"] == 1
+
+
+def test_log_meal_override_string_zero_grams_and_nonzero_portions_is_refused(base):
+    """Just outside the new agreement: a string zero and a non-zero portion
+    still disagree by definition."""
+    nutrition.save_meal(
+        "Petit-dej", [{"ingredient": "skyr", "grams": 200}, {"ingredient": "Cruesli", "grams": 50}]
+    )
+    with pytest.raises(nutrition.NutritionError, match="not both"):
+        nutrition.log_meal(
+            "Petit-dej",
+            log_date="2026-08-24",
+            overrides=[{"ingredient": "Cruesli", "grams": "0", "portions": "1"}],
+        )
+
+
 def test_log_meal_override_of_grams_zero_and_portions_one_is_still_refused(base):
     """Just outside the new agreement: unequal values are still a genuine
     contradiction, not a "leave it out" of any spelling."""
@@ -1668,6 +1830,17 @@ def test_update_ingredient_clear_note_still_nulls_it(base):
     assert result["cleared_fields"] == ["note"]
 
 
+def test_update_ingredient_clear_emits_the_shared_cleared_note(base):
+    """`update_ingredient` used to report a clear through `cleared_fields`
+    alone, unlike `coach.update_event`'s `_clear_notes(cleared, blanked,
+    clearable)` pair — the same erase, described in the response, in one
+    tool and not the other."""
+    result = nutrition.update_ingredient(name="Cruesli", clear=["note"])
+    assert result["cleared_fields"] == ["note"]
+    assert "cleared_note" in result
+    assert "erased" in result["cleared_note"]
+
+
 def test_update_ingredient_clear_portion_label_still_nulls_it(base):
     result = nutrition.update_ingredient(name="skyr", clear=["portion_label"])
     stored = nutrition.search_ingredients("skyr")["matches"][0]
@@ -1705,6 +1878,9 @@ def test_update_ingredient_empty_list_aliases_is_also_ignored_and_reported(base)
     stored = nutrition.search_ingredients("skyr")["matches"][0]
     assert stored["aliases"] == ["skyr"]
     assert result["ignored_blank_fields"] == ["aliases"]
+    # "empty text" misdescribes a list — the note must read as list-shaped.
+    assert "empty text" not in result["ignored_blank_note"]
+    assert "clear=['aliases']" in result["ignored_blank_note"]
 
 
 def test_update_ingredient_clear_aliases_empties_it(base):
@@ -1712,6 +1888,12 @@ def test_update_ingredient_clear_aliases_empties_it(base):
     stored = nutrition.search_ingredients("Skyr nature")["matches"][0]
     assert stored["aliases"] == []
     assert result["cleared_fields"] == ["aliases"]
+    # The storage column `aliases_json` is an implementation detail of this
+    # table and must never leak into a response the caller reads.
+    assert "aliases_json" not in result["updated_fields"]
+    # A list is not text: the shared note must not describe it as one — the
+    # same defect `_blank_phrase` was fixed for.
+    assert "text" not in result["cleared_note"]
     logged = nutrition.log_food([{"ingredient": "skyr", "grams": 200}])
     assert logged["logged"] == 0
     assert "no ingredient named" in logged["rejections"][0]["reason"]
@@ -1728,7 +1910,7 @@ def test_update_ingredient_aliases_of_a_real_list_still_replaces(base):
     """Value just outside the blank guard: a non-empty list still replaces
     what was stored."""
     result = nutrition.update_ingredient(name="skyr", aliases=["yaourt"])
-    assert result["updated_fields"] == ["aliases_json"]
+    assert result["updated_fields"] == ["aliases"]
     stored = nutrition.search_ingredients("yaourt")["matches"][0]
     assert stored["aliases"] == ["yaourt"]
 
@@ -1750,7 +1932,9 @@ def test_update_ingredient_blank_new_name_does_not_rename_and_is_reported(base):
 def test_update_ingredient_new_name_of_x_still_renames(base):
     """Value just outside the blank guard."""
     result = nutrition.update_ingredient(name="skyr", new_name="x")
-    assert result["updated_fields"] == ["name", "name_key"]
+    # `name_key` is the folded lookup column a rename rewrites alongside
+    # `name`; it is storage, not a field the caller passed or can read back.
+    assert result["updated_fields"] == ["name"]
     stored = nutrition.search_ingredients("x")["matches"][0]
     assert stored["name"] == "x"
 
@@ -1884,6 +2068,51 @@ def test_save_meal_clears_its_note(base):
     )
     assert result["stored"]["note"] is None
     assert result["cleared_fields"] == ["note"]
+
+
+def test_save_meal_clear_emits_the_shared_cleared_note(base):
+    """`save_meal` used to report a clear through `cleared_fields` alone —
+    the only update tool that did not also emit `cleared_note`."""
+    nutrition.save_meal("Petit-dej", [{"ingredient": "skyr", "grams": 200}], note="old note")
+    result = nutrition.save_meal(
+        "Petit-dej", [{"ingredient": "skyr", "grams": 200}], clear=["note"]
+    )
+    assert result["cleared_fields"] == ["note"]
+    assert "cleared_note" in result
+
+
+def test_save_meal_blank_note_on_an_existing_meal_is_reported_not_silent(base):
+    """The only update path in this server that ignored a blank field without
+    saying so: `save_meal(note="")` against an existing meal correctly kept
+    the stored note, but reported nothing — every other update tool names
+    the field in `ignored_blank_fields`."""
+    nutrition.save_meal("Petit-dej", [{"ingredient": "skyr", "grams": 200}], note="keep")
+    result = nutrition.save_meal("Petit-dej", [{"ingredient": "skyr", "grams": 200}], note="")
+    assert result["stored"]["note"] == "keep"
+    assert result["ignored_blank_fields"] == ["note"]
+    assert "not an instruction to erase" in result["ignored_blank_note"]
+
+    # Just outside the guard: a real value still replaces what is stored.
+    replaced = nutrition.save_meal("Petit-dej", [{"ingredient": "skyr", "grams": 200}], note="x")
+    assert replaced["stored"]["note"] == "x"
+    assert "ignored_blank_fields" not in replaced
+
+
+def test_save_meal_blank_note_on_a_new_meal_is_simply_absent(base):
+    result = nutrition.save_meal(
+        "Brand New Meal Name", [{"ingredient": "skyr", "grams": 200}], note=""
+    )
+    assert result["stored"]["note"] is None
+    assert "ignored_blank_fields" not in result
+
+
+def test_save_meal_blank_and_clear_of_note_is_not_double_reported(base):
+    nutrition.save_meal("Petit-dej", [{"ingredient": "skyr", "grams": 200}], note="old note")
+    result = nutrition.save_meal(
+        "Petit-dej", [{"ingredient": "skyr", "grams": 200}], note="", clear=["note"]
+    )
+    assert result["cleared_fields"] == ["note"]
+    assert "ignored_blank_fields" not in result
 
 
 def test_save_meal_on_a_brand_new_name_with_a_bad_clear_field_is_refused(base):

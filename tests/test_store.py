@@ -386,6 +386,16 @@ def test_migration_7_is_registered_and_current_version_follows():
     assert store.CURRENT_SCHEMA_VERSION == 7
 
 
+def test_migrations_stay_append_only_through_version_7():
+    """Migrations are append-only: removing or renumbering one that has
+    already run anywhere corrupts every database that already applied it.
+    Pins the full registered sequence, not just the tail, so dropping an
+    earlier entry (which can leave the tail and the version constant looking
+    consistent) still fails."""
+    assert store.CURRENT_SCHEMA_VERSION == 7
+    assert [version for version, _ in store.MIGRATIONS] == [1, 2, 3, 4, 5, 6, 7]
+
+
 def test_migration_6_is_a_no_op_on_a_database_already_correct(db):
     """Idempotency: running migration 6's own statements twice against a
     database whose sequence is already right must not change anything."""

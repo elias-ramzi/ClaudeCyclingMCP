@@ -14,12 +14,16 @@ import json
 import os
 import subprocess
 import sys
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 GOLDEN = ROOT / "golden"
+# Relative, not a literal: a hardcoded event date turns into a past event the
+# day the calendar passes it, and a past event is refused or filtered.
+FUTURE_EVENT_DATE = (date.today() + timedelta(days=30)).isoformat()
 
 
 class Client:
@@ -67,6 +71,10 @@ class Client:
         if not line:
             raise AssertionError("server closed the connection")
         return json.loads(line)
+
+    def list_tools(self) -> list[dict]:
+        self._send({"jsonrpc": "2.0", "id": self._next(), "method": "tools/list"})
+        return self._read()["result"]["tools"]
 
     def call(self, tool: str, **arguments):
         self._send(
@@ -283,6 +291,17 @@ def coach_client(tmp_path_factory):
     client.close()
 
 
+def test_even_the_plain_client_never_sees_the_real_database(client):
+    """The `client` fixture sets no database path of its own, and `server_info`
+    opens whatever the server resolves — which used to be the author's real
+    `~/.claude-cycling/coach.db` (its `-shm` file changed on every suite run).
+    `tests/conftest.py` points the whole session at a scratch path instead."""
+    from cycling_mcp.store import DEFAULT_DB_PATH
+
+    info = client.call("server_info")
+    assert info["database"]["path"] != str(DEFAULT_DB_PATH)
+
+
 def test_server_info_reports_the_temporary_database(coach_client):
     info = coach_client.call("server_info")
     assert info["database"]["exists"] is False, "reporting must not create it"
@@ -359,6 +378,43 @@ def test_a_refusal_arrives_as_an_answer_not_an_error(coach_client):
     assert "_error" not in result
     assert result["ok"] is False
     assert "Check the units" in result["error"]
+
+
+def test_a_nan_distance_over_the_wire_refuses_and_keeps_the_stored_value(coach_client):
+    """pydantic's lax float type lets the string 'nan' through untyped;
+    unguarded, SQLite would bind it as NULL over a field that is not even in
+    CLEARABLE_EVENT_FIELDS."""
+    event = coach_client.call(
+        "add_event",
+        name="Wire NaN distance",
+        event_date=FUTURE_EVENT_DATE,
+        distance_km=148.0,
+        priority="C",
+    )
+    result = coach_client.call("update_event", event_id=event["stored"]["id"], distance_km="nan")
+    assert result["ok"] is False
+    assert "distance_km" in result["error"]
+    events = coach_client.call("list_events", when="all")["events"]
+    assert next(e for e in events if e["id"] == event["stored"]["id"])["distance_km"] == 148.0
+
+
+def test_an_inf_distance_over_the_wire_is_refused(coach_client):
+    result = coach_client.call(
+        "add_event",
+        name="Wire Inf distance",
+        event_date=FUTURE_EVENT_DATE,
+        distance_km="inf",
+        priority="C",
+    )
+    assert result["ok"] is False
+    assert "distance_km" in result["error"]
+
+
+def test_a_nan_ftp_over_the_wire_names_value_watts(coach_client):
+    result = coach_client.call("log_ftp", value_watts="nan")
+    assert result["ok"] is False
+    assert "value_watts" in result["error"]
+    assert "cannot convert" not in result["error"]
 
 
 def test_every_coach_tool_answers_over_stdio(coach_client):
@@ -538,6 +594,25 @@ def test_unlinking_a_planned_session_survives_the_schema(coach_client):
     assert result["cleared_fields"] == ["linked_activity_id"]
     assert result["planned_workout"]["linked_activity_id"] is None
     assert result["planned_workout"]["status"] == "missed"
+
+
+def test_the_update_planned_workout_description_matches_the_revert_rule(coach_client):
+    """The tool description used to say unlinking always reverts to
+    `planned`, which is stale — it can revert to `pushed`, and a model
+    reading that description could re-push a duplicate — and it never
+    mentioned the `status_kept_note` case at all."""
+    tools = {tool["name"]: tool for tool in coach_client.list_tools()}
+    description = tools["update_planned_workout"]["description"]
+    normalized = " ".join(description.split())
+    assert "pushed" in description
+    assert "status_kept_note" in description
+    assert "reverts it to `planned`" not in description
+    # The parenthetical used to claim a re-link that only corrected which ride
+    # was attached also keeps `completed` on unlink — false whenever the first
+    # link auto-completed the session, since link_activity's else branch
+    # leaves that record untouched for a later unlink to revert from.
+    assert "a re-link that only corrected which ride) — `completed` is kept" not in normalized
+    assert "re-link that only corrects which ride is attached keeps the first" in normalized
 
 
 def test_one_malformed_item_does_not_lose_the_rest_of_the_week(coach_client):
@@ -864,6 +939,45 @@ def test_update_ingredient_clear_survives_the_schema(nutrition_client):
     assert result["ok"] is True
     assert result["cleared_fields"] == ["package_price"]
     assert result["ingredient"]["cost_per_100g"] is None
+
+
+def test_update_ingredient_clear_aliases_survives_the_schema(nutrition_client):
+    """`aliases` is missing from the `update_ingredient` tool's `**changes`
+    forwarding in server.py as often as it is missing from its description —
+    a new ingredient (never touching skyr, whose alias later tests log by)
+    checks the schema actually lets `clear=["aliases"]` through."""
+    added = nutrition_client.call(
+        "add_ingredients",
+        ingredients=[
+            {
+                "name": "Aliased probe ingredient",
+                "aliases": ["probe-alias"],
+                "kcal_100g": 100,
+                "protein_100g": 1,
+                "fiber_100g": 1,
+            }
+        ],
+    )
+    ingredient_id = added["ingredients"][0]["id"]
+    result = nutrition_client.call(
+        "update_ingredient", ingredient_id=ingredient_id, clear=["aliases"]
+    )
+    assert "_error" not in result
+    assert result["ok"] is True
+    assert result["cleared_fields"] == ["aliases"]
+    assert "cleared_note" in result
+    assert result["ingredient"]["aliases"] == []
+    assert "aliases_json" not in result["updated_fields"]
+
+
+def test_the_update_ingredient_description_mentions_aliases(nutrition_client):
+    """The description used to list the clearable fields without `aliases`
+    and say a name outside that set is refused — a model reading it would
+    conclude aliases cannot be cleared at all."""
+    tools = {tool["name"]: tool for tool in nutrition_client.list_tools()}
+    description = tools["update_ingredient"]["description"]
+    assert "aliases" in description
+    assert 'clear=["aliases"]' in description
 
 
 def test_a_coach_and_a_nutrition_enum_both_tolerate_case_after_unification(

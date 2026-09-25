@@ -78,6 +78,26 @@ _LAP_ALIASES: dict[str, tuple[str, ...]] = {
 
 _INT_FIELDS = {"avg_hr", "max_hr"}
 
+# A Garmin summary or a manual entry writes 0 for a channel it did not record —
+# not "the athlete's heart rate was zero". The null-preserving import merge
+# (coach.py `import_activities`) only protects a stored value from an incoming
+# `None`, so without this fold a re-sync carrying these placeholder zeros would
+# silently overwrite a real NP or HR from an earlier, richer payload. Every
+# reader already treats <= 0 as "no measurement" via `training._positive`, so
+# folding at write time makes the stored row agree with how it is read.
+# `distance_m`/`elevation_gain_m`/`calories` (and, on a lap, `avg_cadence`) are
+# deliberately excluded: 0 there can be a real trainer datum, and
+# `coach._ACTIVITY_GUARDED_FIELDS` reads them raw for the same reason.
+_PLACEHOLDER_ZERO_FIELDS = (
+    "duration_s",
+    "moving_duration_s",
+    "avg_hr",
+    "max_hr",
+    "avg_power",
+    "max_power",
+    "normalized_power",
+)
+
 # SQLite's INTEGER column is signed 64-bit. A finite float that survives
 # `_number`'s inf/NaN guard can still `round()` to a Python int outside this
 # range — the sqlite3 binding raises its own OverflowError at INSERT time,
@@ -736,9 +756,13 @@ def normalize_activity(item: dict) -> tuple[dict | None, str | None]:
                     f"activity {activity_id}: {field} is outside the range this database "
                     f"stores ({values[field]!r})"
                 )
-            row[field] = value
+            row[field] = None if field in _PLACEHOLDER_ZERO_FIELDS and value <= 0 else value
         else:
-            row[field] = number
+            row[field] = (
+                None
+                if field in _PLACEHOLDER_ZERO_FIELDS and number is not None and number <= 0
+                else number
+            )
 
     # Both `start_time_local` and `start_time_utc` were already judged
     # individually above, so whichever one `local_date_of` reads from here is
@@ -771,10 +795,14 @@ def row_flags(row: dict) -> list[str]:
         flags.append("no_utc_time")
     if not row.get("sub_sport"):
         flags.append("no_sport_type")
-    # Read through the same placeholder rule every read surface applies
-    # (`_positive`): a stored 0 or negative here is no measurement, and a flag
-    # computed from the raw column would sit in the same response dict as the
-    # nulled projection, each telling a different story about the same row.
+    # `_positive` here is defence, not the primary guard: `normalize_activity`
+    # already folds a placeholder 0/negative to None before this row exists, so
+    # ordinarily these calls just see None or a real measurement. The read
+    # through `_positive` protects a row stored before that fold existed, or one
+    # restored by `import_data` from an export taken before it — either way a
+    # non-positive value can still reach this column, and the same rule the
+    # read surfaces apply (coach.py's `_activity_out`/`_lap_out`) keeps the flag
+    # and the value telling one story.
     if _positive(row.get("duration_s")) is None:
         flags.append("no_duration")
     if _positive(row.get("avg_power")) is None and _positive(row.get("normalized_power")) is None:
@@ -813,7 +841,17 @@ def normalize_lap(item: dict, index: int) -> dict:
             # `float(2**63 - 1)` rounds up to `2**63` and the largest value
             # SQLite can store thins to None on the lap path alone.
             value = raw if isinstance(raw, int) and not isinstance(raw, bool) else round(number)
-            row[field] = value if _SQLITE_INT_MIN <= value <= _SQLITE_INT_MAX else None
+            if not (_SQLITE_INT_MIN <= value <= _SQLITE_INT_MAX):
+                value = None
+            row[field] = (
+                None
+                if field in _PLACEHOLDER_ZERO_FIELDS and value is not None and value <= 0
+                else value
+            )
         else:
-            row[field] = number
+            row[field] = (
+                None
+                if field in _PLACEHOLDER_ZERO_FIELDS and number is not None and number <= 0
+                else number
+            )
     return row

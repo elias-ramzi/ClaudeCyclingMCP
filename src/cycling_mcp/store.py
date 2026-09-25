@@ -508,9 +508,12 @@ def _migrate_7_pre_link_status() -> list[str]:
     inference wrong in both directions — and a session pushed *after* being
     linked read the pre-update NULL and reverted to `planned` under a note
     claiming the workout was never sent anywhere. Recording the real value at
-    link time removes the guess entirely; a row linked before this migration
-    has NULL here and the caller falls back to the old inference, softening
-    the claim it can no longer back up.
+    link time removes the guess entirely.
+
+    NULL means the unlink does not revert: either the row predates this
+    column, or a status written by hand since the link has already cleared
+    it. Either way there is nothing recorded to revert to, so the caller
+    keeps the current status and says so rather than guessing.
     """
     return ["ALTER TABLE planned_workouts ADD COLUMN pre_link_status TEXT"]
 

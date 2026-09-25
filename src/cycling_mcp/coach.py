@@ -47,6 +47,7 @@ from .training import (
     TWENTY_MINUTE_FACTOR,
     Load,
     _positive,
+    caller_fields,
     classify_block,
     compare_block,
     compute_activity_load,
@@ -136,6 +137,13 @@ CLEARABLE_ACTIVITY_FIELDS = ("feel", "note", "rpe")
 #: actually missed could never be told apart from one that was ridden: the week
 #: dropped it from both deviation lists at once.
 CLEARABLE_PLANNED_FIELDS = ("linked_activity_id", "note")
+#: `update_planned_workout`'s storage columns, named back for `updated_fields`
+#: (see `training.caller_fields`).
+_PLANNED_STORAGE_COLUMNS: dict[str, str | None] = {
+    "spec_json": "spec",
+    "warnings_json": None,
+    "pre_link_status": None,
+}
 FTP_METHODS = (
     "stated",
     "20min_test",
@@ -251,54 +259,80 @@ def _project(row: sqlite3.Row | dict, fields: tuple[str, ...]) -> dict:
     return projected
 
 
-#: The measured physiological fields on an activity row — as opposed to
-#: `duration_s`/`distance_m`/`elevation_gain_m`/`calories`, where 0 can be a
-#: real trainer datum and stays raw.
-_ACTIVITY_MEASURED_FIELDS = ("avg_hr", "max_hr", "avg_power", "max_power", "normalized_power")
+#: The fields on an activity row where a stored 0 or negative means "not
+#: measured" rather than "measured as zero" — the duration and physiological
+#: channels Garmin writes a placeholder into for a channel it did not record.
+#: `distance_m`/`elevation_gain_m`/`calories` stay raw: a trainer ride can
+#: genuinely log 0 there, and `garmin_import._PLACEHOLDER_ZERO_FIELDS` keeps
+#: them out of the write-time fold for the same reason.
+_ACTIVITY_GUARDED_FIELDS = (
+    "duration_s",
+    "moving_duration_s",
+    "avg_hr",
+    "max_hr",
+    "avg_power",
+    "max_power",
+    "normalized_power",
+)
 
 
 def _activity_out(row: sqlite3.Row | dict) -> dict:
     """An activity row projected through `_ACTIVITY_OUT_FIELDS`, with every
-    measured physiological field routed through `_positive` first.
+    guarded field routed through `_positive` and its flags recomputed fresh.
 
     `_project` alone hands back whatever is stored, including a placeholder
-    `avg_hr: 0` or `avg_power: -50` from a payload with no meter or strap on
-    that channel — read raw at a display surface, those sit next to a null
-    TSS as if they were real numbers, or print as "-50 W" in a summary
-    sentence. Every `_project(row, _ACTIVITY_OUT_FIELDS)` call site uses this
-    instead, so the guard cannot be applied at some and missed at others.
+    `duration_s: 0` or `avg_power: -50` from a payload with no meter, strap or
+    readable duration on that channel — read raw at a display surface, those
+    sit next to a null TSS or print as "00:00"/"-1:59:00" in a summary
+    sentence as if they were real. Every `_project(row, _ACTIVITY_OUT_FIELDS)`
+    call site uses this instead, so the guard cannot be applied at some and
+    missed at others.
+
+    `flags` is derived from this projection via `row_flags`, not read back
+    from the stored `flags_json` column: a row imported before the
+    placeholder-zero fold existed (or restored by `import_data` from an
+    export taken before it) can carry a placeholder in a guarded field beside
+    a `flags_json` computed when there was nothing to flag. Deriving on read
+    keeps the flags and the nulled fields below telling one story about one
+    row. `flags_json` itself is untouched by this — it is still written at
+    import time, and `export_data` and the merge diff in `import_activities`
+    read that stored snapshot, not this one.
     """
     out = _project(row, _ACTIVITY_OUT_FIELDS)
-    for field in _ACTIVITY_MEASURED_FIELDS:
+    out["flags"] = row_flags(out)
+    for field in _ACTIVITY_GUARDED_FIELDS:
         out[field] = _positive(out.get(field))
     return out
 
 
-#: The measured physiological fields on a lap row — the same reasoning as
-#: `_ACTIVITY_MEASURED_FIELDS`. `duration_s`/`moving_duration_s`/`distance_m`/
-#: `elevation_gain_m` stay raw: a stored 0 there can be a real trainer datum,
-#: and `laps_missing_duration`/the overshoot-shortfall check already guard
-#: `duration_s` at their own call sites via `_positive`, on the stored value —
-#: guarding it again here would not change that, since `_positive` is
-#: idempotent, but the duration readers rely on seeing the stored number, not
-#: a pre-nulled one, to keep their own comments honest about what they guard.
-#: `avg_cadence` is left raw on purpose: a 0 there is the same kind of
-#: placeholder as the others, but cadence is not part of compliance scoring
-#: or any TSS method, so nothing downstream reads it as a measurement — there
-#: is no confident-wrong-number surface for it to sit next to.
-_LAP_MEASURED_FIELDS = ("avg_power", "max_power", "normalized_power", "avg_hr", "max_hr")
+#: The fields on a lap row where a stored 0 or negative means "not measured"
+#: — the same reasoning as `_ACTIVITY_GUARDED_FIELDS`. `distance_m`/
+#: `elevation_gain_m` stay raw: a stored 0 there can be a real trainer datum.
+#: `avg_cadence` is left raw on purpose too: a 0 there is the same kind of
+#: placeholder as the others, but cadence is not part of compliance scoring or
+#: any TSS method, so nothing downstream reads it as a measurement — there is
+#: no confident-wrong-number surface for it to sit next to.
+_LAP_GUARDED_FIELDS = (
+    "duration_s",
+    "moving_duration_s",
+    "avg_power",
+    "max_power",
+    "normalized_power",
+    "avg_hr",
+    "max_hr",
+)
 
 
 def _lap_out(row: sqlite3.Row | dict) -> dict:
-    """A lap row projected through `_LAP_OUT_FIELDS`, with every measured
-    physiological field routed through `_positive` first — the lap-level twin
-    of `_activity_out`. A lap carrying `avg_power: 0` or `avg_hr: -150` from a
-    payload with no meter or strap on that channel would otherwise be echoed
-    verbatim at a display surface, next to a null TSS or a compliance verdict,
-    as if it were a real number.
+    """A lap row projected through `_LAP_OUT_FIELDS`, with every guarded
+    field routed through `_positive` first — the lap-level twin of
+    `_activity_out`. A lap carrying `duration_s: 0` or `avg_hr: -150` from a
+    payload with no meter, strap or readable duration on that channel would
+    otherwise be echoed verbatim at a display surface, next to a null TSS or
+    a compliance verdict, as if it were a real number.
     """
     out = _project(row, _LAP_OUT_FIELDS)
-    for field in _LAP_MEASURED_FIELDS:
+    for field in _LAP_GUARDED_FIELDS:
         out[field] = _positive(out.get(field))
     return out
 
@@ -395,9 +429,15 @@ def _stage_clear(
 
 
 def _blank_phrase(blanked: list[str]) -> str:
-    """ "note was given as empty text" — the clause both blank answers open with."""
+    """ "note was given empty" — the clause both blank answers open with.
+
+    Shape-neutral on purpose: "empty text" reads wrong for `aliases`, which is
+    a list, not text — a caller who passes `aliases=[]` and reads "given as
+    empty text" back has no reason to think the tool understood what they
+    sent.
+    """
     names = ", ".join(sorted(blanked))
-    return f"{names} {'was' if len(blanked) == 1 else 'were'} given as empty text"
+    return f"{names} {'was' if len(blanked) == 1 else 'were'} given empty"
 
 
 def _clear_notes(cleared: list[str], blanked: list[str], clearable: tuple[str, ...]) -> dict:
@@ -426,7 +466,7 @@ def _blank_text_note(blanked: list[str], clearable: tuple[str, ...]) -> dict:
         "ignored_blank_fields": sorted(blanked),
         "ignored_blank_note": (
             f"{_blank_phrase(blanked)}, which is not an instruction to erase what is stored, "
-            f"so the stored value was left unchanged. Pass the corrected text to replace it.{how}"
+            f"so the stored value was left unchanged. Pass the corrected value to replace it.{how}"
         ),
     }
 
@@ -440,7 +480,7 @@ def _cleared_note(cleared: list[str]) -> dict:
         "cleared_note": (
             f"{', '.join(cleared)} {'was' if len(cleared) == 1 else 'were'} erased and now "
             f"hold{'s' if len(cleared) == 1 else ''} nothing. This is the only way to empty a "
-            "stored text field; blank text is ignored."
+            "stored field; a blank value is ignored."
         ),
     }
 
@@ -473,6 +513,18 @@ def _check_range(value: float, limits: tuple[float, float], what: str, unit: str
             f"store it. Check the units; a wrong {what} silently rescales every zone and "
             f"every training-load number computed from it."
         )
+
+
+def _non_negative(value: Any, what: str) -> float:
+    """A distance or elevation cannot be negative; `_check_range` talks about zones and units,
+    which is the wrong message for a field that just needs a floor. Shared by `add_event` and
+    `update_event` so their two copies of the same check cannot drift apart. Takes the value
+    as given and coerces it here, so the refusal quotes what the caller sent (`'-1'`), not
+    the float it became."""
+    number = _real_number(value, what)
+    if number < 0:
+        raise CoachError(f"{what} must be at least 0, got {value!r}")
+    return number
 
 
 def _one_of(value: str | None, allowed: tuple[str, ...], what: str) -> str | None:
@@ -1265,8 +1317,6 @@ def log_weight(
     the question rather than refusing — but every W/kg computed from a pounds
     figure is wrong by a factor of 2.2, so the question is worth asking.
     """
-    # The original of what became `training.real_number` — refactored onto
-    # the shared coercer so the eighth call site is not an eighth copy.
     value = _real_number(value_kg, "value_kg")
     _check_range(value, WEIGHT_LIMITS_KG, "weight", "kg")
     when = parse_date(effective_date, "effective_date") if effective_date else date.today()
@@ -1530,8 +1580,8 @@ def add_event(
                 athlete_id,
                 label,
                 when.isoformat(),
-                None if distance_km is None else _real_number(distance_km, "distance_km"),
-                None if elevation_m is None else _real_number(elevation_m, "elevation_m"),
+                None if distance_km is None else _non_negative(distance_km, "distance_km"),
+                None if elevation_m is None else _non_negative(elevation_m, "elevation_m"),
                 priority,
                 status,
                 _text(note),
@@ -1565,9 +1615,9 @@ def update_event(
     if event_date is not None:
         updates["event_date"] = parse_date(event_date, "event_date").isoformat()
     if distance_km is not None:
-        updates["distance_km"] = _real_number(distance_km, "distance_km")
+        updates["distance_km"] = _non_negative(distance_km, "distance_km")
     if elevation_m is not None:
-        updates["elevation_m"] = _real_number(elevation_m, "elevation_m")
+        updates["elevation_m"] = _non_negative(elevation_m, "elevation_m")
     if priority is not None:
         updates["priority"] = _one_of(priority.upper(), EVENT_PRIORITIES, "priority")
     if status is not None:
@@ -2095,13 +2145,16 @@ def import_activity_laps(
     # mismatch no missing lap can explain, and suppressing that let a genuine
     # wrong-ride import through in silence.
     # A stored zero goes with the null, not with the real durations. Manual
-    # entries and thin payloads carry `"duration": 0` and the importer stores
-    # the 0 as given, so reading it as a length made the ride's own splits get
-    # accused of belonging to a different ride — the zero-versus-null rule one
-    # comparison over: a placeholder zero is not a measurement, and comparing
-    # against it manufactures the deviation. Anything at or below zero, in
-    # fact, which is the same test `compute_activity_load` applies before it
-    # will score a ride.
+    # entries and thin payloads carry `"duration": 0`, and `normalize_activity`
+    # now stores NULL for it rather than the 0 as given — this `_positive` read
+    # is defence for a row imported before that fold existed, or restored by
+    # `import_data` from an export taken before it. Without it, reading a
+    # placeholder as a length made the ride's own splits get accused of
+    # belonging to a different ride — the zero-versus-null rule one comparison
+    # over: a placeholder zero is not a measurement, and comparing against it
+    # manufactures the deviation. Anything at or below zero, in fact, which is
+    # the same test `compute_activity_load` applies before it will score a
+    # ride.
     ride_seconds = _positive(activity.get("duration_s"))
     overshoot = ride_seconds is not None and total - ride_seconds > 60
     shortfall = ride_seconds is not None and ride_seconds - total > 60
@@ -2398,19 +2451,25 @@ def link_activity(
         # decision, and silently flipping it lost the coaching information.
         completes = planned["status"] in AUTO_COMPLETABLE_STATUSES
         if completes:
-            # `pre_link_status` records the status auto-completed FROM, so an
-            # unlink can revert to it directly rather than re-deriving a
-            # guess from `pushed_to` (see update_planned_workout). Only
-            # written on the branch that actually changes status: a re-link
-            # of an already-`completed` session is a mislink correction, not
-            # a fresh completion, and must not overwrite whatever the first
-            # link recorded.
+            # `pre_link_status` non-NULL means exactly one thing: this link
+            # auto-completed the session and nothing has written status since
+            # (update_planned_workout nulls it the moment a caller passes
+            # `status` by hand). An unlink can then revert to it directly,
+            # with no guessing from `pushed_to`. Only written on this branch
+            # — a re-link of an already-`completed` session is a mislink
+            # correction, not a fresh completion, and must not overwrite
+            # whatever the first link recorded.
             conn.execute(
                 "UPDATE planned_workouts SET linked_activity_id = ?, "
                 "status = 'completed', pre_link_status = ?, updated_at = ? WHERE id = ?",
                 (chosen["id"], planned["status"], now_utc(), planned_workout_id),
             )
         else:
+            # A re-link of a session that is already `completed` (mislink
+            # correction) or that the coach deliberately left `skipped`/
+            # `missed`. `pre_link_status` is untouched: if the first link's
+            # value is still sitting there it is still the truth, because
+            # any status written by hand since would already have nulled it.
             conn.execute(
                 "UPDATE planned_workouts SET linked_activity_id = ?, updated_at = ? WHERE id = ?",
                 (chosen["id"], now_utc(), planned_workout_id),
@@ -2584,16 +2643,29 @@ def update_planned_workout(
     without saying otherwise once left a `completed` session with no ride at
     all — invisible to `planned_not_ridden` (no AUTO_COMPLETABLE status left to
     walk back from) and to `ridden_not_planned` (there is no ride). Clearing a
-    real link with no explicit `status` in the same call now reverts `status`
-    from `completed` back to whichever of `planned` / `pushed` it was linked
-    from — `link_activity` auto-completes from both, so unlinking a session
-    that was already on a platform must not claim it as unsent — and the
-    response says so in `status_reverted_note`. Pass `status` explicitly to
-    keep `completed` (or set anything else) instead.
+    real link with no explicit `status` in the same call reverts `status` from
+    `completed` back to the exact status `link_activity` auto-completed it
+    FROM — `planned` or `pushed` — but only when nothing has set `status` by
+    hand since that link; the response says so in `status_reverted_note`.
+    Passing `status` here, in any earlier call since the link, or the link
+    never having auto-completed the session (it was already `completed` by
+    hand when linked), all mean the same thing: there is no recorded
+    link-status to revert to, so `completed` is kept and the response says so
+    in `status_kept_note` instead. A re-link that only corrects which ride is
+    attached keeps the first link's record, so unlinking after it still
+    reverts. Pass `status` explicitly to set anything else.
     """
     updates: dict[str, Any] = {}
     if status is not None:
         updates["status"] = _one_of(status, PLANNED_STATUSES, "status")
+        # A status set by hand supersedes the link's bookkeeping: whatever
+        # `link_activity` recorded about the status it auto-completed FROM no
+        # longer describes what an unlink should revert to, once the caller
+        # has stated a status directly. Staged unconditionally — cheap when
+        # the column is already NULL, and the only way an unlink can later
+        # tell "auto-completed, nothing since" apart from "someone set this
+        # status by hand" (see the revert branch below).
+        updates["pre_link_status"] = None
     if scheduled_date is not None:
         updates["scheduled_date"] = parse_date(scheduled_date, "scheduled_date").isoformat()
     if pushed_to is not None:
@@ -2638,34 +2710,29 @@ def update_planned_workout(
         # already NULL, so this also requires a link to have actually
         # existed — otherwise a manually `completed` session with no link
         # (ridden on another app) had its status reverted by an unrelated
-        # clear. An explicit `status` in the same call always wins.
+        # clear. An explicit `status` in the same call always wins, and so
+        # does `row["pre_link_status"] is None`: that column is non-NULL only
+        # while "this link auto-completed the session and nothing has
+        # written status since" is true (link_activity sets it, any hand
+        # status write above nulls it), so a NULL here means there is no
+        # recorded link-status left to revert to — the row predates the
+        # column, or a hand status write already consumed it.
         status_reverted = (
             "linked_activity_id" in cleared
             and row["linked_activity_id"] is not None
             and "status" not in updates
             and row["status"] == "completed"
+            and row["pre_link_status"] is not None
         )
-        status_recorded = False
         if status_reverted:
-            if row["pre_link_status"] is not None:
-                # `link_activity` recorded the exact status it auto-completed
-                # FROM. Reading it back beats re-deriving a guess from
-                # `pushed_to`, which cannot tell "never pushed" apart from
-                # "pushed, then walked back to planned" (pushed_to lingers —
-                # it is not clearable), and cannot see a status the coach
-                # changed by hand after the link. Cleared in the same UPDATE:
-                # it is only ever evidence about the link that is now undone.
-                reverted_status = row["pre_link_status"]
-                updates["pre_link_status"] = None
-                status_recorded = True
-            else:
-                # Legacy row, linked before this column existed: fall back to
-                # the old inference. Read the value THIS call is staging, not
-                # the pre-update row — `update_planned_workout(pushed_to=...,
-                # clear=["linked_activity_id"])` in one call must see the
-                # pushed_to it is itself writing, not the NULL it replaces.
-                staged_pushed_to = updates.get("pushed_to", row["pushed_to"])
-                reverted_status = "pushed" if staged_pushed_to else "planned"
+            # Read back the exact status `link_activity` auto-completed FROM,
+            # rather than re-deriving a guess from `pushed_to` — which cannot
+            # tell "never pushed" apart from "pushed, then walked back to
+            # planned" (`pushed_to` lingers; it is not clearable). Cleared in
+            # the same UPDATE: it is only ever evidence about the link that
+            # is now undone.
+            reverted_status = row["pre_link_status"]
+            updates["pre_link_status"] = None
             updates["status"] = reverted_status
 
         # `pre_link_status` is only ever evidence about the link this call just
@@ -2694,10 +2761,9 @@ def update_planned_workout(
 
     result: dict[str, Any] = {
         "updated": True,
-        # `pre_link_status` excluded: it is bookkeeping for the next unlink,
-        # not a field any read surface exposes, so naming it here would tell a
-        # caller nothing they could look up or act on.
-        "updated_fields": sorted(key for key in updates if key != "pre_link_status"),
+        # `pre_link_status` is bookkeeping for the next unlink, and a spec is
+        # stored as two columns; none of the three is a name the caller passed.
+        "updated_fields": caller_fields(updates, _PLANNED_STORAGE_COLUMNS),
         "planned_workout": _planned_summary(stored or {}),
         **_clear_notes(cleared, blanked, CLEARABLE_PLANNED_FIELDS),
     }
@@ -2709,16 +2775,25 @@ def update_planned_workout(
             "otherwise nothing distinguishes a session on the head unit from one in MyWhoosh."
         )
     if status_reverted:
-        tail = (
-            "— the same way link_activity set it, undone."
-            if status_recorded
-            else "(inferred from pushed_to; the pre-link status was not recorded)."
-        )
         result["status_reverted_note"] = (
             f"linked_activity_id was cleared with no explicit status, so status reverted from "
-            f"completed to {reverted_status} {tail} A completed session with no ride at all "
-            "would otherwise be invisible to both deviation lists in get_week. Pass status "
-            "explicitly ('missed', 'skipped') if that is what actually happened."
+            f"completed to {reverted_status} — the same way link_activity set it, undone. "
+            "A completed session with no ride at all would otherwise be invisible to both "
+            "deviation lists in get_week. Pass status explicitly ('missed', 'skipped') if that "
+            "is what actually happened."
+        )
+    elif (
+        "linked_activity_id" in cleared
+        and row["linked_activity_id"] is not None
+        and "status" not in updates
+        and row["status"] == "completed"
+        and row["pre_link_status"] is None
+    ):
+        result["status_kept_note"] = (
+            "linked_activity_id was cleared and status stays completed: this link did not set "
+            "it — it was set by hand, or the link predates the recorded pre-link status — so "
+            "nothing was reverted. Pass status explicitly ('planned', 'missed', 'skipped') if "
+            "that is wrong."
         )
     return result
 
@@ -2875,6 +2950,10 @@ def get_week(
         if event:
             entry["event"] = {"id": event["id"], "name": event["name"]}
             continue
+        # `entry` came from `_activity_out` above, which already routes
+        # `duration_s` through `_positive` — a placeholder 0 or a bad negative
+        # is None here already, so `format_duration_or` prints "unknown"
+        # rather than "00:00"/"-1:59:00" without a second guard on this read.
         unplanned.append(
             {
                 "activity_id": entry["id"],
@@ -2995,7 +3074,7 @@ def compute_load(
     params: list[Any] = [athlete_id]
     if activity_ids:
         clauses.append(f"id IN ({', '.join('?' for _ in activity_ids)})")
-        params.extend(int(value) for value in activity_ids)
+        params.extend(_whole_number(value, "activity_ids") for value in activity_ids)
     if start:
         clauses.append("local_date >= ?")
         params.append(parse_date(start, "start").isoformat())
@@ -3021,10 +3100,11 @@ def compute_load(
                     "local_date": activity["local_date"],
                     "name": activity["name"],
                     "sport": activity["sport"],
-                    "duration": format_duration_or(activity["duration_s"], "unknown"),
                     # Through `_positive`, same as every other display surface —
-                    # a placeholder 0 or a bad negative datum must not sit next
-                    # to a null TSS as if it were a real reading.
+                    # a placeholder 0 or a bad negative datum must not print as
+                    # "00:00" or "-1:59:00" next to a null TSS as if it were a
+                    # real reading.
+                    "duration": format_duration_or(_positive(activity["duration_s"]), "unknown"),
                     "normalized_power": _positive(activity["normalized_power"]),
                     "avg_power": _positive(activity["avg_power"]),
                     "avg_hr": _positive(activity["avg_hr"]),
@@ -3614,7 +3694,8 @@ def import_data(data: dict, force: bool = False, expected_digest: str | None = N
                 ),
             }
 
-    exported_version = int(data.get("schema_version") or 0)
+    raw_version = data.get("schema_version")
+    exported_version = 0 if raw_version is None else _whole_number(raw_version, "schema_version")
     if exported_version > CURRENT_SCHEMA_VERSION:
         return {
             "restored": False,

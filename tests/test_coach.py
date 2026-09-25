@@ -8,6 +8,7 @@ a week, a plan stored that cannot be rendered on the morning it is due.
 
 from __future__ import annotations
 
+import json
 from datetime import date, timedelta
 
 import pytest
@@ -333,6 +334,64 @@ def test_a_bool_distance_is_refused_not_stored_as_one_kilometre():
         coach.add_event("Race", FUTURE_EVENT_DATE, distance_km=True)
 
 
+def test_a_negative_event_distance_or_elevation_is_refused():
+    """Distance and elevation have no range check at all otherwise — a typo'd
+    minus sign used to store a negative course profile without comment."""
+    with pytest.raises(coach.CoachError, match="distance_km"):
+        coach.add_event("Race", FUTURE_EVENT_DATE, distance_km=-1)
+    event = coach.add_event("Race", FUTURE_EVENT_DATE)["stored"]
+    with pytest.raises(coach.CoachError, match="elevation_m"):
+        coach.update_event(event["id"], elevation_m=-1)
+
+
+def test_a_negative_distance_refusal_names_the_value_as_given():
+    """The refusal quotes what the caller sent, not the float it coerced to —
+    `'-1'` rather than `-1.0`, so the caller can find it in their own call."""
+    with pytest.raises(coach.CoachError, match=r"got '-1'"):
+        coach.add_event("Race", FUTURE_EVENT_DATE, distance_km="-1")
+
+
+def test_compute_load_refuses_a_malformed_activity_id():
+    """A list inside `activity_ids` used to raise a bare `TypeError` out of
+    `int()` — outside `_coach`'s catch tuple — and `7.9` silently selected
+    activity 7."""
+    with pytest.raises(coach.CoachError, match="activity_ids"):
+        coach.compute_load(activity_ids=[[7]])
+    with pytest.raises(coach.CoachError, match="activity_ids"):
+        coach.compute_load(activity_ids=[7.9])
+
+
+def test_compute_load_accepts_a_whole_float_activity_id():
+    """Just outside the guard: `7.0` is the id 7, not a refusal."""
+    assert coach.compute_load(activity_ids=[7.0])["activities"] == []
+
+
+def test_zero_event_distance_or_elevation_still_stores():
+    """Just outside the non-negativity guard: 0 is a genuine (if odd) value,
+    not a refusal."""
+    event = coach.add_event("Race", FUTURE_EVENT_DATE, distance_km=0, elevation_m=0)["stored"]
+    assert event["distance_km"] == 0.0
+    assert event["elevation_m"] == 0.0
+
+
+def test_a_nan_event_distance_is_refused_not_stored_as_a_null():
+    """SQLite binds a NaN as NULL — distance_km is not in
+    CLEARABLE_EVENT_FIELDS, so update_event must never turn a stored 148.0
+    into a silent null through this field."""
+    event = coach.add_event("La Bisou", FUTURE_EVENT_DATE, distance_km=148.0)["stored"]
+    with pytest.raises(coach.CoachError, match="distance_km"):
+        coach.update_event(event["id"], distance_km=float("nan"))
+    stored = coach.list_events(when="all")["events"]
+    assert next(e for e in stored if e["id"] == event["id"])["distance_km"] == 148.0
+
+
+def test_a_nan_ftp_is_refused_naming_value_watts_not_a_round_crash():
+    """log_ftp used to crash inside round() with 'cannot convert float NaN to
+    integer', reaching _coach's ValueError backstop with no field named."""
+    with pytest.raises(coach.CoachError, match="value_watts"):
+        coach.log_ftp(value_watts=float("nan"))
+
+
 def test_ordinary_floats_still_store_through_the_shared_coercer():
     """Just outside the guard: real numbers in every routed field still land."""
     assert coach.update_profile(height_cm=178.5)["athlete"]["height_cm"] == 178.5
@@ -402,6 +461,24 @@ def test_replacing_a_spec_with_an_invalid_one_changes_nothing():
     with pytest.raises(coach.CoachError, match="nothing was changed"):
         coach.update_planned_workout(planned_id, spec={"name": "broken"})
     assert coach.get_week("2026-07-01", "2026-07-10")["planned_workouts"][0]["spec"] == SPEC
+
+
+def test_replacing_a_spec_reports_spec_not_its_storage_columns():
+    """`updated_fields` names what the caller passed. `spec_json` and
+    `warnings_json` are the columns a spec is stored in — neither is a name a
+    caller can pass back, so a response naming them names nothing usable."""
+    saved = coach.save_planned_workouts([{"spec": SPEC, "scheduled_date": "2026-07-05"}])
+    planned_id = saved["planned_workouts"][0]["id"]
+    result = coach.update_planned_workout(planned_id, spec=SPEC)
+    assert result["updated_fields"] == ["spec"]
+
+
+def test_a_status_only_update_does_not_report_a_spec():
+    """Value just outside the mapping: no spec given, no spec reported."""
+    saved = coach.save_planned_workouts([{"spec": SPEC, "scheduled_date": "2026-07-05"}])
+    planned_id = saved["planned_workouts"][0]["id"]
+    result = coach.update_planned_workout(planned_id, status="skipped")
+    assert result["updated_fields"] == ["status"]
 
 
 def test_marking_pushed_without_a_platform_is_called_out():
@@ -777,11 +854,64 @@ def test_a_restore_from_a_newer_schema_is_refused():
     assert "Upgrade first" in result["reason"]
 
 
+@pytest.mark.parametrize("bad_version", [[7], True, 7.9])
+def test_import_data_refuses_a_malformed_schema_version_by_name(bad_version):
+    """`int([7])` is a bare TypeError past _coach; `int(True)` reads as v1
+    silently; `int(7.9)` truncates silently. All three must refuse by name
+    instead."""
+    _populate()
+    export = coach.export_data()
+    export["data"]["schema_version"] = bad_version
+    with pytest.raises(coach.CoachError, match="schema_version"):
+        coach.import_data(export["data"], force=True)
+
+
+@pytest.mark.parametrize("version", [7.0, "7"])
+def test_import_data_accepts_equivalent_schema_version_spellings(version):
+    """Just outside the guard: an integral float and a numeral string are
+    genuine whole numbers, not malformed ones."""
+    _populate()
+    export = coach.export_data()
+    export["data"]["schema_version"] = version
+    result = coach.import_data(export["data"], force=True)
+    assert result["restored"] is True
+
+
+def test_import_data_treats_a_missing_schema_version_as_zero():
+    _populate()
+    export = coach.export_data()
+    del export["data"]["schema_version"]
+    result = coach.import_data(export["data"], force=True)
+    assert result["restored"] is True
+
+
 def test_a_restore_into_an_empty_database_needs_no_force():
     _populate()
     export = coach.export_data()
     coach.import_data(export["data"], force=True)  # clears and refills
     assert coach.list_activities()["count"] == 1
+
+
+def test_a_text_value_restored_into_a_measured_column_lists_as_none_not_a_crash():
+    """The measured columns carry no STRICT/CHECK constraint, so a payload
+    hand-edited between an export and a restore can leave text sitting in one.
+    A bare `value > 0` there is a raw `TypeError` that takes the whole listing
+    down; `_positive` must read it as no measurement instead."""
+    coach.import_activities([RIDE])
+    planned_id = coach.save_planned_workouts([{"spec": SPEC, "scheduled_date": "2026-07-05"}])[
+        "planned_workouts"
+    ][0]["id"]
+    coach.link_activity(planned_id, garmin_activity_id="5001")
+
+    export = coach.export_data()
+    export["data"]["tables"]["activities"][0]["max_power"] = "n/a"
+    coach.import_data(export["data"], force=True)
+
+    listed = coach.list_activities()["activities"][0]
+    assert listed["max_power"] is None
+    # Neither read surface raises on the corrupted row.
+    coach.compute_load()
+    coach.compliance_report(planned_id)
 
 
 # --------------------------------------------------------------------------
@@ -1337,6 +1467,77 @@ def test_a_flag_clears_when_the_detail_fetch_fills_the_gap():
 
 
 # --------------------------------------------------------------------------
+# a re-sync carrying Garmin's placeholder zeros must not overwrite a real
+# measurement — the write-time fold, not only the display-time guard
+# --------------------------------------------------------------------------
+
+_ZERO_SYNC_ID = "7301"
+
+
+def _rich_ride(**overrides):
+    return {
+        "activityId": _ZERO_SYNC_ID,
+        "activityType": {"typeKey": "road_biking"},
+        "startTimeLocal": "2026-07-05 08:00:00",
+        "startTimeGMT": "2026-07-05 06:00:00",
+        "duration": 3600,
+        "normPower": 230,
+        "avgPower": 210,
+        "averageHR": 150,
+        **overrides,
+    }
+
+
+def test_a_zero_filled_re_sync_does_not_erase_a_rides_measurements():
+    """Garmin's thin summaries and manual entries carry `duration: 0` for a
+    channel they did not record — not a real reading of zero. Without the
+    write-time fold, the null-preserving merge treats that 0 as a value and a
+    re-sync with a thinner payload overwrites a richer one Garmin already
+    sent."""
+    coach.log_ftp(value_watts=250, effective_date="2026-06-01")
+    coach.import_activities([_rich_ride()])
+    before = coach.compute_load()["activities"][0]
+    assert before["tss"] == pytest.approx(84.6, abs=0.05)
+    assert before["method"] == "power"
+
+    result = coach.import_activities([_rich_ride(duration=0, normPower=0, avgPower=0, averageHR=0)])
+    assert result["unchanged"] == 1
+    assert result["updated"] == 0
+
+    after = coach.compute_load()["activities"][0]
+    assert after["tss"] == before["tss"]
+    assert after["method"] == "power"
+
+    stored = coach.list_activities()["activities"][0]
+    assert stored["normalized_power"] == 230.0
+    assert stored["avg_hr"] == 150
+
+
+def test_a_zero_calories_re_sync_is_the_one_field_that_still_changes():
+    """The deliberate boundary: `calories` is not in the placeholder fold, so
+    a re-sync that genuinely reports 0 there is taken at its word — the
+    measured fields above it are unaffected."""
+    coach.import_activities([_rich_ride(calories=500)])
+    result = coach.import_activities([_rich_ride(calories=0)])
+    assert result["updated"] == 1
+    entry = result["activities"]["updated"][0]
+    assert entry["changed_fields"] == ["calories"]
+    assert entry["normalized_power"] == 230.0
+    assert entry["avg_power"] == 210.0
+    assert entry["avg_hr"] == 150
+
+
+def test_a_first_import_of_zeros_stores_null_and_flags_it():
+    result = coach.import_activities([_rich_ride(duration=0, normPower=0, avgPower=0)])
+    entry = result["activities"]["inserted"][0]
+    assert entry["duration_s"] is None
+    assert entry["avg_power"] is None
+    assert entry["normalized_power"] is None
+    assert "no_duration" in entry["flags"]
+    assert "no_power" in entry["flags"]
+
+
+# --------------------------------------------------------------------------
 # review round 2 — several of these are regressions from the round 1 fixes
 # --------------------------------------------------------------------------
 
@@ -1637,7 +1838,7 @@ def test_an_update_that_is_only_blank_text_refuses_and_says_why():
     """Otherwise the refusal reads "pass at least one field" to a caller who
     passed one."""
     event = coach.add_event("Club 100", "2026-07-04", priority="B", note="church")["stored"]
-    with pytest.raises(coach.CoachError, match="empty text"):
+    with pytest.raises(coach.CoachError, match="given empty"):
         coach.update_event(event["id"], note="")
     assert coach.list_events()["events"][0]["note"] == "church"
 
@@ -1830,6 +2031,95 @@ def test_a_ride_with_no_duration_reads_as_unknown_in_the_week_and_the_load():
     assert "unknown duration, was ridden with nothing planned" in unplanned[0]["sentence"]
     assert "0:00" not in unplanned[0]["sentence"]
     assert coach.compute_load()["activities"][0]["duration"] == "unknown"
+
+
+# --------------------------------------------------------------------------
+# a stored duration outside the placeholder-zero fold (a row imported before
+# it existed, or restored by import_data) reads as unknown everywhere, not
+# just where it happens to be re-guarded
+# --------------------------------------------------------------------------
+
+
+def _set_stored_duration(activity_id: int, duration_s) -> None:
+    import sqlite3
+
+    conn = sqlite3.connect(store.db_path())
+    conn.execute("UPDATE activities SET duration_s = ? WHERE id = ?", (duration_s, activity_id))
+    conn.commit()
+    conn.close()
+
+
+def test_a_negative_stored_duration_reads_as_unknown_everywhere():
+    coach.import_activities([RIDE])
+    activity_id = coach.list_activities()["activities"][0]["id"]
+    _set_stored_duration(activity_id, -60)
+
+    load_row = coach.compute_load()["activities"][0]
+    assert load_row["duration"] == "unknown"
+
+    listed = coach.list_activities()["activities"][0]
+    assert listed["duration_s"] is None
+    assert "no_duration" in listed["flags"]
+
+    week = coach.get_week("2026-07-05", "2026-07-05", today="2026-07-20")
+    unplanned = week["deviations"]["ridden_not_planned"][0]
+    assert unplanned["duration"] == "unknown"
+    assert "unknown duration" in unplanned["sentence"]
+
+
+def test_a_zero_stored_duration_reads_as_unknown_not_00_00():
+    coach.import_activities([RIDE])
+    activity_id = coach.list_activities()["activities"][0]["id"]
+    _set_stored_duration(activity_id, 0)
+    assert coach.compute_load()["activities"][0]["duration"] == "unknown"
+
+    _set_stored_duration(activity_id, 1)
+    assert coach.compute_load()["activities"][0]["duration"] != "unknown"
+
+
+def test_a_legacy_row_with_placeholder_power_and_no_stored_flags_lists_no_power():
+    """A row stored before the placeholder rule existed can carry a raw 0 in a
+    guarded column beside a `flags_json` computed when there was nothing to
+    flag. Flags are derived fresh on read, so they still agree with what the
+    row now shows."""
+    import sqlite3
+
+    coach.import_activities([RIDE])
+    activity_id = coach.list_activities()["activities"][0]["id"]
+    conn = sqlite3.connect(store.db_path())
+    conn.execute(
+        "UPDATE activities SET avg_power = 0, normalized_power = 0, flags_json = NULL WHERE id = ?",
+        (activity_id,),
+    )
+    conn.commit()
+    conn.close()
+
+    listed = coach.list_activities()["activities"][0]
+    assert listed["avg_power"] is None
+    assert "no_power" in listed["flags"]
+
+
+def test_flags_are_derived_on_read_and_still_stored_for_export():
+    """Storage is untouched by the read: `export_data` still carries whatever
+    `flags_json` was written at import time, even though `list_activities`
+    shows flags recomputed from the current row."""
+    import sqlite3
+
+    coach.import_activities([RIDE])
+    activity_id = coach.list_activities()["activities"][0]["id"]
+    conn = sqlite3.connect(store.db_path())
+    conn.execute(
+        "UPDATE activities SET avg_power = 0, normalized_power = 0, flags_json = NULL WHERE id = ?",
+        (activity_id,),
+    )
+    conn.commit()
+    conn.close()
+
+    listed = coach.list_activities()["activities"][0]
+    assert "no_power" in listed["flags"]
+
+    exported = coach.export_data()["data"]["tables"]["activities"][0]
+    assert exported["flags_json"] is None
 
 
 def test_laps_with_no_duration_are_counted_not_accused():
@@ -2036,7 +2326,7 @@ def test_a_stored_constraint_can_be_retired_explicitly():
     result = coach.update_profile(clear=["constraints"])
 
     assert result["cleared_fields"] == ["constraints"]
-    assert "only way to empty a stored text field" in result["cleared_note"]
+    assert "only way to empty a stored field" in result["cleared_note"]
     assert result["athlete"]["constraints"] is None
     assert coach.get_profile()["athlete"]["constraints"] is None
 
@@ -2168,9 +2458,11 @@ def test_one_corrupt_timestamp_does_not_cost_the_batch():
 
 
 def test_a_zero_duration_ride_does_not_accuse_its_own_splits():
-    """Manual entries carry `"duration": 0` and the importer stores the 0. The
-    round-4 rewrite read it as a real length with `is not None`, so importing
-    the ride's own laps reported them as belonging to a different ride."""
+    """The importer now stores NULL for `"duration": 0`, so this test pins the
+    write-time fold end to end. The `_positive` read at `import_activity_laps`
+    is defence for a stored 0 surviving from a row imported before the fold
+    (or restored by `import_data`), pinned separately by the legacy-row twin
+    below."""
     coach.import_activities(
         [
             {
@@ -2188,6 +2480,22 @@ def test_a_zero_duration_ride_does_not_accuse_its_own_splits():
     assert "the activity carries no usable duration" in result["duration_check"]
 
 
+def test_a_legacy_zero_duration_row_does_not_accuse_its_own_splits():
+    """A row imported before the placeholder-zero fold existed (or restored by
+    `import_data`) can still carry a raw stored 0. `import_activity_laps`
+    reads the activity's duration through `_positive`, so this stored 0 is
+    caught the same way a freshly-folded NULL is."""
+    coach.import_activities([RIDE])  # 4200 s
+    activity_id = coach.list_activities()["activities"][0]["id"]
+    _set_stored_duration(activity_id, 0)
+
+    result = coach.import_activity_laps(
+        {"lapDTOs": [{"lapIndex": 1, "duration": 1200.0}]}, garmin_activity_id="5001"
+    )
+    assert "warning" not in result
+    assert "the activity carries no usable duration" in result["duration_check"]
+
+
 def test_a_zero_duration_lap_is_untimed_not_a_zero_length_one():
     coach.import_activities([RIDE])  # 4200 s
     result = coach.import_activity_laps(
@@ -2196,6 +2504,15 @@ def test_a_zero_duration_lap_is_untimed_not_a_zero_length_one():
     )
     assert result["laps_missing_duration"] == 1
     assert "warning" not in result
+
+
+def test_a_legacy_zero_duration_lap_row_reads_as_untimed():
+    """A lap row stored before the placeholder-zero fold existed (or restored
+    by `import_data`) can still carry a raw stored 0 in `duration_s`.
+    `_lap_out` — the only path a stored lap reaches a caller through, in both
+    `import_activity_laps` and `compliance_report` — reads it through
+    `_positive`, the same defence as for a freshly-folded NULL."""
+    assert coach._lap_out({"lap_index": 1, "duration_s": 0})["duration_s"] is None
 
 
 def test_the_lap_sentences_agree_with_their_subject():
@@ -2418,7 +2735,11 @@ def test_get_form_starting_exactly_at_the_plausible_date_floor_is_unchanged():
 def test_compliance_report_zero_duration_ride_is_not_a_measurement():
     """A stored 0 is the same placeholder as a null duration, not a ride that
     took no time at all — comparing it against the plan asserted a deviation
-    nobody actually rode."""
+    nobody actually rode. The importer now stores NULL for this input, so
+    this test pins the write-time fold end to end; the `_positive` read at
+    `compliance_report` is defence for a stored 0 surviving from a row
+    imported before the fold, pinned separately by the legacy-row twin
+    below."""
     coach.log_ftp(value_watts=266, effective_date="2026-06-01")
     coach.import_activities(
         [
@@ -2439,6 +2760,32 @@ def test_compliance_report_zero_duration_ride_is_not_a_measurement():
     assert not any(
         "shorter than planned" in s or "longer than planned" in s for s in report["sentences"]
     )
+
+
+def test_compliance_report_legacy_zero_duration_ride_is_not_a_measurement():
+    """A row stored before the placeholder-zero fold existed (or restored by
+    `import_data`) can still carry a raw stored 0 in `duration_s`.
+    `compliance_report` reads it through `_positive`, the same defence as for
+    a freshly-folded NULL."""
+    coach.log_ftp(value_watts=266, effective_date="2026-06-01")
+    coach.import_activities(
+        [
+            {
+                "activityId": 9501,
+                "activityType": {"typeKey": "road_biking"},
+                "startTimeLocal": "2026-07-05 08:00:00",
+                "duration": 4200.0,
+            }
+        ]
+    )
+    activity_id = coach.list_activities()["activities"][0]["id"]
+    _set_stored_duration(activity_id, 0)
+    saved = coach.save_planned_workouts([{"spec": SPEC, "scheduled_date": "2026-07-05"}])
+    planned_id = saved["planned_workouts"][0]["id"]
+    coach.link_activity(planned_id, auto=True)
+    report = coach.compliance_report(planned_id)
+    assert report["actual"]["duration_s"] is None
+    assert any("carries no duration" in s for s in report["sentences"])
 
 
 def test_compliance_report_zero_avg_hr_and_power_are_not_measurements():
@@ -2601,6 +2948,9 @@ def test_unlinking_a_manually_completed_session_with_no_link_does_not_revert():
     result = coach.update_planned_workout(planned_id, clear=["linked_activity_id"])
     assert result["planned_workout"]["status"] == "completed"
     assert "status_reverted_note" not in result
+    # No link ever existed, so there is nothing for status_kept_note to say
+    # either — that note is specifically about a link that did not revert.
+    assert "status_kept_note" not in result
 
 
 def _upcoming_status(event_id):
@@ -2896,7 +3246,11 @@ def test_link_activity_candidate_with_negative_duration_has_no_delta_and_sorts_l
     """A negative stored duration is a bad datum, not a fast ride — routed
     through _positive the same way compute_activity_load and compare_block
     treat every other stored duration, so a candidate cannot carry a
-    confident nonsense duration_delta_s."""
+    confident nonsense duration_delta_s. The importer now stores NULL for
+    this input, so this test pins the write-time fold end to end; the
+    `_positive` read at the candidate builder is defence for a stored
+    negative surviving from a row imported before the fold, pinned
+    separately by the legacy-row twin below."""
     coach.log_ftp(value_watts=266, effective_date="2026-06-01")
     saved = coach.save_planned_workouts([{"spec": SPEC, "scheduled_date": "2026-07-05"}])
     planned_id = saved["planned_workouts"][0]["id"]
@@ -2917,6 +3271,38 @@ def test_link_activity_candidate_with_negative_duration_has_no_delta_and_sorts_l
     assert result["linked"] is False
     ids = [candidate["garmin_activity_id"] for candidate in result["candidates"]]
     assert ids == ["5001", "9900"]
+    assert "duration_delta_s" in result["candidates"][0]
+    assert "duration_delta_s" not in result["candidates"][1]
+
+
+def test_link_activity_candidate_with_legacy_negative_duration_has_no_delta_and_sorts_last():
+    """A row stored before the placeholder-zero fold existed (or restored by
+    `import_data`) can still carry a raw negative `duration_s`. The candidate
+    builder reads it through `_positive`, the same defence as for a
+    freshly-folded NULL."""
+    coach.log_ftp(value_watts=266, effective_date="2026-06-01")
+    saved = coach.save_planned_workouts([{"spec": SPEC, "scheduled_date": "2026-07-05"}])
+    planned_id = saved["planned_workouts"][0]["id"]
+    coach.import_activities([RIDE])  # duration 4200s, delta +600s against 3600s planned
+    coach.import_activities(
+        [
+            {
+                "activityId": 9901,
+                "activityType": {"typeKey": "road_biking"},
+                "startTimeLocal": "2026-07-05 09:00:00",
+                "startTimeGMT": "2026-07-05 07:00:00",
+                "duration": 3600.0,
+            }
+        ]
+    )
+    activities = coach.list_activities()["activities"]
+    legacy_id = next(a["id"] for a in activities if a["garmin_activity_id"] == "9901")
+    _set_stored_duration(legacy_id, -100)
+
+    result = coach.link_activity(planned_id, auto=True)
+    assert result["linked"] is False
+    ids = [candidate["garmin_activity_id"] for candidate in result["candidates"]]
+    assert ids == ["5001", "9901"]
     assert "duration_delta_s" in result["candidates"][0]
     assert "duration_delta_s" not in result["candidates"][1]
 
@@ -3197,12 +3583,12 @@ def test_walked_back_to_planned_after_a_push_reverts_to_planned_not_pushed():
     assert result["planned_workout"]["status"] == "planned"
 
 
-def test_legacy_row_with_no_pre_link_status_falls_back_and_reads_the_staged_value():
-    """Probe (a)'s legacy variant: a row linked before this column existed
-    (simulated here with a raw UPDATE) falls back to the old pushed_to
-    inference — but must read the value THIS call is staging, not the
-    pre-update NULL, and the note must not claim a recorded status it does
-    not have."""
+def test_a_legacy_null_record_on_a_completed_link_is_kept_not_inferred():
+    """A row with pre_link_status NULL on a completed, linked session — either
+    it predates the column, or a hand status write already consumed the
+    record — must not fall back to guessing from pushed_to. status stays
+    completed and status_kept_note says so, with no 'inferred' text
+    anywhere in the response."""
     import sqlite3
 
     saved = coach.save_planned_workouts([{"spec": SPEC, "scheduled_date": "2026-07-05"}])
@@ -3219,10 +3605,90 @@ def test_legacy_row_with_no_pre_link_status_falls_back_and_reads_the_staged_valu
     result = coach.update_planned_workout(
         planned_id, pushed_to="garmin", clear=["linked_activity_id"]
     )
-    assert result["planned_workout"]["status"] == "pushed"
-    note = result["status_reverted_note"]
-    assert "inferred from pushed_to" in note
-    assert "the same way link_activity set it" not in note
+    assert result["planned_workout"]["status"] == "completed"
+    assert "status_reverted_note" not in result
+    assert "status_kept_note" in result
+    assert "predates" in result["status_kept_note"]
+    assert "inferred" not in json.dumps(result)
+
+
+def test_unlinking_a_hand_completed_then_linked_session_keeps_completed():
+    """Probe (a): status set to completed by hand (ridden on another app),
+    then link_activity attaches a ride to it (the else branch — the session
+    was already completed, so this cannot be a fresh auto-completion). The
+    link never recorded a pre_link_status, so unlinking must keep completed,
+    not revert it to planned under a note that falsely claims link_activity
+    set it."""
+    saved = coach.save_planned_workouts([{"spec": SPEC, "scheduled_date": "2026-07-05"}])
+    planned_id = saved["planned_workouts"][0]["id"]
+    coach.update_planned_workout(planned_id, status="completed")
+    coach.import_activities([RIDE])
+    coach.link_activity(planned_id, activity_id=None, garmin_activity_id="5001")
+    assert _pre_link_status(planned_id) is None
+
+    result = coach.update_planned_workout(planned_id, clear=["linked_activity_id"])
+    assert result["planned_workout"]["status"] == "completed"
+    assert "status_reverted_note" not in result
+    assert "status_kept_note" in result
+    assert "set by hand" in result["status_kept_note"]
+
+
+def test_a_hand_status_after_the_link_nulls_the_record_and_unlink_keeps_it():
+    """Probe (b): link_activity auto-completes (pre_link_status == 'planned'),
+    then the coach hand-sets 'skipped' (nulling the record — a hand status
+    write supersedes it) and then hand-sets 'completed' again. Unlinking must
+    keep completed and say so, not revert to planned under the false claim
+    that link_activity set it."""
+    saved = coach.save_planned_workouts([{"spec": SPEC, "scheduled_date": "2026-07-05"}])
+    planned_id = saved["planned_workouts"][0]["id"]
+    coach.import_activities([RIDE])
+    coach.link_activity(planned_id, auto=True)
+    assert _pre_link_status(planned_id) == "planned"
+
+    coach.update_planned_workout(planned_id, status="skipped")
+    assert _pre_link_status(planned_id) is None
+    coach.update_planned_workout(planned_id, status="completed")
+
+    result = coach.update_planned_workout(planned_id, clear=["linked_activity_id"])
+    assert result["planned_workout"]["status"] == "completed"
+    assert "status_reverted_note" not in result
+    assert "status_kept_note" in result
+
+
+def test_a_mislink_correction_relink_keeps_the_first_record_and_still_reverts():
+    """Value just outside the guard: re-linking an already-completed session
+    to a different ride (a mislink correction, link_activity's else branch)
+    must not touch the pre_link_status the first link recorded. It is still
+    the truth — nothing has set status by hand since — so unlinking still
+    reverts, all the way back to the status recorded by the FIRST link."""
+    saved = coach.save_planned_workouts([{"spec": SPEC, "scheduled_date": "2026-07-05"}])
+    planned_id = saved["planned_workouts"][0]["id"]
+    coach.import_activities([RIDE])
+    coach.link_activity(planned_id, auto=True)
+    assert _pre_link_status(planned_id) == "planned"
+
+    coach.import_activities(
+        [
+            {
+                "activityId": 5002,
+                "activityType": {"typeKey": "virtual_ride"},
+                "startTimeLocal": "2026-07-05 09:00:00",
+                "startTimeGMT": "2026-07-05 07:00:00",
+                "duration": 3600.0,
+            }
+        ]
+    )
+    second = next(
+        a for a in coach.list_activities()["activities"] if a["garmin_activity_id"] == "5002"
+    )
+    relinked = coach.link_activity(planned_id, activity_id=second["id"])
+    assert relinked["linked"] is True
+    assert _pre_link_status(planned_id) == "planned"
+
+    result = coach.update_planned_workout(planned_id, clear=["linked_activity_id"])
+    assert result["planned_workout"]["status"] == "planned"
+    assert "status_reverted_note" in result
+    assert "the same way link_activity set it, undone" in result["status_reverted_note"]
 
 
 def test_an_explicit_status_unlink_still_clears_pre_link_status():

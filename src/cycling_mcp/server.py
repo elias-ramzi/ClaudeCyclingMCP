@@ -1551,11 +1551,18 @@ def update_planned_workout(
     from both of get_week's deviation lists and compliance_report keeps
     answering about the wrong ride.
 
-    Unlinking alone, with no `status` given, on a session link_activity had set
-    to `completed` reverts it to `planned` — the same way it was set, undone —
-    so it does not sit `completed` with no ride behind it, invisible to both
-    deviation lists. The response names the revert; pass `status` explicitly
-    (`missed`, `skipped`) in the same call to record what actually happened.
+    Unlinking alone, with no `status` given, reverts `status` from `completed`
+    back to the exact status link_activity auto-completed it FROM — `planned`
+    or `pushed` — so it does not sit `completed` with no ride behind it,
+    invisible to both deviation lists. This only fires when nothing has set
+    `status` by hand since that link: the response names the revert in
+    `status_reverted_note`. Otherwise — status was set by hand at any point
+    since, or the link never auto-completed the session at all (it was
+    already `completed` by hand when linked) — `completed` is kept and the
+    response says so in `status_kept_note`. A re-link that only corrects
+    which ride is attached keeps the first link's record, so unlinking after
+    it still reverts. Pass `status` explicitly (`missed`, `skipped`) in the
+    same call to record what actually happened.
     """
     return _coach(
         coach.update_planned_workout,
@@ -1843,17 +1850,24 @@ def update_ingredient(
     been lived is a measurement, not a view over current data.
 
     Identify by `ingredient_id`, or by `name` — which resolves exactly, the same
-    way logging does. `new_name` renames.
+    way logging does. `new_name` renames; a blank `new_name` is ignored rather
+    than renaming the ingredient to itself, the same rule as every blank field
+    below.
 
     `clear=["package_price"]` (or `package_weight_g`, `default_portion_g`,
-    `portion_label`, `note`, or any of the optional per-100g macros) returns
-    that field to unknown. `name`, the required macros and `state` cannot be
-    cleared — an ingredient with no calories is a corrupt row, not one with an
-    unknown figure — and a name outside that set is refused rather than quietly
-    ignored.
+    `portion_label`, `note`, `aliases`, or any of the optional per-100g
+    macros) returns that field to unknown. `name`, the required macros and
+    `state` cannot be cleared — an ingredient with no calories is a corrupt
+    row, not one with an unknown figure — and a name outside that set is
+    refused rather than quietly ignored.
 
-    A blank `note` or `portion_label` is ignored rather than stored — the
-    response names it in `ignored_blank_fields` — and `clear` empties it.
+    A blank `note` or `portion_label` is ignored rather than stored. `aliases`
+    given blank (an empty string, or a list of only blank strings) or as an
+    empty list `[]` is ignored the same way — a real, non-empty list still
+    replaces what is stored. Every one of these is named in
+    `ignored_blank_fields` rather than silently discarded, and `clear=[...]`
+    is the one path to actually emptying the field — `clear=["aliases"]` is
+    how an ingredient ends up with no aliases at all.
     """
     return _nutrition(
         nutrition.update_ingredient,

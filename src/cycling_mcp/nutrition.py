@@ -37,8 +37,10 @@ from .spec import SpecError, load_spec
 from .store import DEFAULT_ATHLETE_ID, now_utc, open_db
 from .training import NON_STARTING_EVENT_STATUSES, _dict, _positive, _text, parse_date
 from .training import agree as _agree
+from .training import caller_fields as _caller_fields
 from .training import one_of as _training_one_of
 from .training import plural as _plural
+from .training import real_number as _training_real_number
 from .training import whole_number as _training_whole_number
 
 GENDERS = ("male", "female", "other")
@@ -76,9 +78,9 @@ DEFAULT_FIBER_G = 30.0
 
 #: The three knobs `suggest_targets` and `confirm_targets` both take, named
 #: once rather than written out at every `_number` call in either function.
-#: Round 7 finding 1 was one divergence between two copies of a range; these
-#: three ranges used to be six separate literals across the two functions —
-#: the exact class of drift a lockstep parity test now pins against.
+#: These three ranges used to be six separate literals across the two
+#: functions — the exact class of drift a lockstep parity test now pins
+#: against, one divergence between two copies of the same range.
 PROTEIN_G_PER_KG_LIMITS = (0.5, 4.0)
 BASELINE_FACTOR_LIMITS = (1.0, 2.5)
 EXERCISE_KCAL_OVERRIDE_LIMITS = (0.0, 15000.0)
@@ -205,6 +207,9 @@ CLEARABLE_INGREDIENT_FIELDS = (
     "package_weight_g",
     "note",
 )
+#: `update_ingredient`'s storage columns, named back for `updated_fields`
+#: (see `training.caller_fields`): `name_key` rides along with `name`.
+_INGREDIENT_STORAGE_COLUMNS: dict[str, str | None] = {"aliases_json": "aliases", "name_key": None}
 
 
 class NutritionError(ValueError):
@@ -237,17 +242,19 @@ def fold(value: str) -> str:
 
 
 def _number(value: Any, what: str, limits: tuple[float, float] | None = None) -> float:
+    """A genuine number, refused rather than silently mangled — see
+    `training.real_number`, which this wraps as a `NutritionError` the same
+    way `coach._real_number` wraps it as a `CoachError`. That gives the bool
+    refusal for free: `add_ingredients` items are untyped dicts, so a
+    spreadsheet paste's `fiber_100g: false` used to reach `float()` intact and
+    store as a quiet `0.0` instead of being refused by name. `limits` — the
+    per-100 g and per-portion ranges — stays this module's own business, on
+    top of what `real_number` guarantees.
+    """
     try:
-        number = float(value)
-    except (TypeError, ValueError, OverflowError) as exc:
-        # OverflowError: a JSON integer has no size limit, so a pasted 400-digit
-        # kcal_100g reaches float() directly — unlike a Python literal, there is
-        # no earlier point where a too-large int could have been refused. Caught
-        # here so it reads as an ordinary refusal naming the field, not a crash;
-        # `_coach`'s own OverflowError clause is the backstop, not the fix.
-        raise NutritionError(f"{what} must be a number, got {value!r}") from exc
-    if number != number or number in (float("inf"), float("-inf")):
-        raise NutritionError(f"{what} must be a real number, got {value!r}")
+        number = _training_real_number(value, what)
+    except ValueError as exc:
+        raise NutritionError(str(exc)) from exc
     if limits is not None:
         low, high = limits
         if not (low <= number <= high):
@@ -264,22 +271,22 @@ def _optional_number(
     return None if value is None else _number(value, what, limits)
 
 
-def _coerce_limit(value: Any, what: str = "limit") -> int:
-    """A whole number, refused rather than silently mangled — see
-    `training.whole_number`, which this wraps as a `NutritionError` the same
-    way `coach._whole_number` wraps it as a `CoachError`. Kept as its own
-    function (rather than every caller reaching for `training.whole_number`
-    directly) because every caller here also wants the same "at least 1"
-    floor, which is this function's own business, not the shared coercer's —
-    a `search_ingredients` `limit` and a `coach.list_activities` `limit` agree
-    on a floor of 1 by coincidence, not because whole numbers in general do.
+def _coerce_limit(value: Any) -> int:
+    """`search_ingredients`' `limit`: a whole number, refused rather than
+    silently mangled — see `training.whole_number`, which this wraps as a
+    `NutritionError` the same way `coach._whole_number` wraps it as a
+    `CoachError`. Kept as its own function, rather than the one caller
+    reaching for `training.whole_number` directly, because the floor of 1
+    below is `search_ingredients`' own business, not a property of whole
+    numbers in general — `coach.list_activities`' `limit` wants the same
+    floor and goes through `coach._whole_number` plus its own check instead.
     """
     try:
-        number = _training_whole_number(value, what)
+        number = _training_whole_number(value, "limit")
     except ValueError as exc:
         raise NutritionError(str(exc)) from exc
     if number < 1:
-        raise NutritionError(f"{what} must be at least 1, got {value!r}")
+        raise NutritionError(f"limit must be at least 1, got {value!r}")
     return number
 
 
@@ -355,11 +362,16 @@ def _clear_fields(
         raise NutritionError(str(exc)) from exc
 
 
-def _blank_text_note(blanked: list[str], clearable: tuple[str, ...]) -> dict:
-    """See `coach._blank_text_note` — what a blank field did (nothing), said out loud."""
-    from .coach import _blank_text_note as _coach_blank_text_note
+def _clear_notes(cleared: list[str], blanked: list[str], clearable: tuple[str, ...]) -> dict:
+    """See `coach._clear_notes` — the one call every update tool reports its empty
+    values through, ported rather than reinvented. Same deferred-import reason
+    as `_clear_fields`: a module-level `from .coach import ...` here would be a
+    real circular import, since `coach.py` imports `GENDERS` from this module
+    at load time.
+    """
+    from .coach import _clear_notes as _coach_clear_notes
 
-    return _coach_blank_text_note(blanked, clearable)
+    return _coach_clear_notes(cleared, blanked, clearable)
 
 
 def _round(value: float | None, places: int = 1) -> float | None:
@@ -525,11 +537,11 @@ def _ingredient_fields(item: dict, existing: dict | None = None) -> tuple[dict, 
         if base and "aliases" in item and not cleaned:
             # Blank means "leave it alone", the same rule as portion_label/note
             # below: `aliases=""` (or `[]`, or a list of only blank strings)
-            # used to silently erase every stored alias — every future
-            # log_food/search_ingredients lookup by it then refused with
-            # near-matches, and nothing in the response said why (round-9
-            # finding 4). On an insert there is nothing stored to protect, so
-            # a blank there is still just the default empty list.
+            # would otherwise silently erase every stored alias, and every
+            # future log_food/search_ingredients lookup by it then refuses
+            # with near-matches and no indication of why they went missing.
+            # On an insert there is nothing stored to protect, so a blank
+            # there is still just the default empty list.
             blanked.append("aliases")
         else:
             fields["aliases_json"] = json.dumps(cleaned, ensure_ascii=False)
@@ -732,9 +744,9 @@ def update_ingredient(
         elif _text(new_name) is None:
             # `new_name` given but blank folds away inside `_ingredient_fields`,
             # which then falls back to the *existing* name — so `fields["name"]`
-            # and `["name_key"]` came back set, unchanged, and the response
-            # reported a rename that never happened, rewriting the row to
-            # itself (round-9 finding 7). Same rule as every other blank text
+            # and `["name_key"]` would otherwise come back set, unchanged, and
+            # the response would report a rename that never happened,
+            # rewriting the row to itself. Same rule as every other blank text
             # field here: ignored, not stored, and named so the caller can
             # tell a no-op from a successful rename.
             fields.pop("name", None)
@@ -742,12 +754,16 @@ def update_ingredient(
             blanked.append("new_name")
         # `CLEARABLE_INGREDIENT_FIELDS` names the field "aliases", matching what
         # `add_ingredients`/`update_ingredient` callers pass in — `aliases_json`
-        # is the storage column, an implementation detail of this table. Staged
-        # under "aliases" here so `_clear_fields`'s both-given conflict check
-        # (`updates.get(key) is not None`) and its NULL assignment land on the
-        # same key the caller and `clearable` both use; translated back to the
-        # real column right after, since that is what the UPDATE/INSERT below
-        # actually builds its assignment list from.
+        # is the storage column, an implementation detail of this table that
+        # must never appear in a response: a caller told to clear "aliases"
+        # who then sees "aliases_json" in `updated_fields` cannot tell whether
+        # the two are the same field. Staged under "aliases" here so
+        # `_clear_fields`'s both-given conflict check (`updates.get(key) is
+        # not None`) and its NULL assignment land on the same key the caller
+        # and `clearable` both use; translated back to the real column right
+        # after, since that is what the UPDATE/INSERT below actually builds
+        # its assignment list from — and translated back again below, purely
+        # for `updated_fields`, so the response never leaks it either.
         if "aliases_json" in fields:
             fields["aliases"] = json.loads(fields.pop("aliases_json"))
         if fields.get("name_key") and fields["name_key"] != row["name_key"]:
@@ -792,12 +808,12 @@ def update_ingredient(
         ).fetchone()["n"]
 
     result: dict[str, Any] = {
-        "updated_fields": sorted(fields),
+        # `fields` still carries storage columns at this point — see the
+        # comment above — so they are named back in the caller's vocabulary.
+        "updated_fields": _caller_fields(fields, _INGREDIENT_STORAGE_COLUMNS),
         "ingredient": _ingredient_out(stored),
     }
-    if cleared:
-        result["cleared_fields"] = cleared
-    result.update(_blank_text_note(blanked, CLEARABLE_INGREDIENT_FIELDS))
+    result.update(_clear_notes(cleared, blanked, CLEARABLE_INGREDIENT_FIELDS))
     if logged:
         result["history_note"] = (
             f"{_plural(logged, 'existing log entry')} kept the macros and cost "
@@ -1051,41 +1067,33 @@ def _quantity(entry: dict, ingredient: dict, allow_zero: bool = False) -> float:
     override of zero — except `{"grams": 0, "portions": 0}` itself, which is
     not a contradiction to begin with: both spellings already mean the same
     "leave it out" under `allow_zero`, so two agreeing zeros return `0.0`
-    rather than being told they disagree. Otherwise, only a single
-    coerced-to-zero field returns `0.0`, and on the portions path it returns
-    before the no-default-portion refusal — omitting an ingredient must not
-    require it to carry a stored portion size. Every caller that is not that
-    loop leaves `allow_zero` at its default, so a stray `grams: 0` elsewhere
-    still reads as "someone forgot the weight", not as an instruction.
+    rather than being told they disagree. A model writes `"0"` as a string
+    exactly as often as a literal `0` in these untyped override dicts, so
+    both sides are coerced through `_number` before the comparison — an
+    `entry["grams"] == entry["portions"] == 0` on the raw values told
+    `{"grams": "0", "portions": 0}` they disagreed when the numbers they
+    named did not. Otherwise, only a single coerced-to-zero field returns
+    `0.0`, and on the portions path it returns before the no-default-portion
+    refusal — omitting an ingredient must not require it to carry a stored
+    portion size. Every caller that is not that loop leaves `allow_zero` at
+    its default, so a stray `grams: 0` elsewhere still reads as "someone
+    forgot the weight", not as an instruction. `grams`/`portions` bools are
+    refused by `_number` itself, one level down.
     """
     grams = entry.get("grams")
     portions = entry.get("portions")
     if grams is not None and portions is not None:
-        if (
-            allow_zero
-            and not isinstance(grams, bool)
-            and not isinstance(portions, bool)
-            and grams == 0
-            and portions == 0
-        ):
-            # Two agreeing zeros are not a conflict: `{"grams": 0, "portions":
-            # 0}` is the old spelling of "leave this ingredient out today"
-            # from before `portions` existed, and both already mean exactly
-            # that under `allow_zero` — "they disagree by definition" below
-            # is simply false when the two numbers are equal (round-9, below
-            # the cap).
-            return 0.0
+        if allow_zero:
+            grams_value = _number(grams, f"{ingredient['name']}: grams", GRAMS_LIMITS)
+            portions_value = _number(portions, f"{ingredient['name']}: portions", (0.0, 100.0))
+            if grams_value == 0 and portions_value == 0:
+                return 0.0
         raise NutritionError(
             f"{ingredient['name']}: give grams or portions, not both — they disagree by "
             f"definition when the portion is not exactly that many grams."
         )
     if grams is not None:
-        if isinstance(grams, bool):
-            # float(True) == 1.0 — an unguarded bool would coerce silently
-            # instead of being refused as the wrong shape, and under
-            # `allow_zero` a stray `False` would be read as "leave it out".
-            raise NutritionError(f"{ingredient['name']}: grams must be a number, got {grams!r}")
-        value = _number(grams, "grams", GRAMS_LIMITS)
+        value = _number(grams, f"{ingredient['name']}: grams", GRAMS_LIMITS)
         if allow_zero and value == 0:
             return 0.0
         if value <= 0:
@@ -1096,9 +1104,7 @@ def _quantity(entry: dict, ingredient: dict, allow_zero: bool = False) -> float:
         return value
     if portions is None:
         raise NutritionError(f"{ingredient['name']}: give grams or portions")
-    if isinstance(portions, bool):
-        raise NutritionError(f"{ingredient['name']}: portions must be a number, got {portions!r}")
-    count = _number(portions, "portions", (0.0, 100.0))
+    count = _number(portions, f"{ingredient['name']}: portions", (0.0, 100.0))
     if allow_zero and count == 0:
         return 0.0
     if count <= 0:
@@ -1263,6 +1269,12 @@ def save_meal(
     own optional fields return to unknown — the same erase-is-a-verb rule
     every other update tool in this server follows. Applies when saving over
     an existing meal; a brand new one already has nothing to clear.
+
+    A blank `note` (`""` or whitespace) on an existing meal is ignored rather
+    than stored, the same rule as `update_ingredient`/`edit_log_entry` — the
+    response names it in `ignored_blank_fields`. On a brand-new meal a blank
+    note is simply absent from the row, silently: there is nothing stored yet
+    to protect, so there is nothing to report either.
     """
     title = _text(name)
     if not title:
@@ -1304,7 +1316,10 @@ def save_meal(
             # branch enforces below. Staged against the same values that
             # branch stages, so the contradiction raises the identical
             # refusal either way, and validated before the INSERT so a bad
-            # call leaves nothing behind.
+            # call leaves nothing behind. A blank note is not staged at all —
+            # there is nothing stored yet to protect, so it is just absent
+            # from the row, the same rule `add_ingredients` follows for a new
+            # ingredient's blank fields.
             staged: dict[str, Any] = {}
             if slot is not None:
                 staged["default_for_slot"] = slot
@@ -1330,15 +1345,21 @@ def save_meal(
             # ever set to begin with — a brand-new row already has nothing to
             # clear, so nothing is reported as cleared.
             cleared: list[str] = []
+            blanked: list[str] = []
         else:
             meal_id = existing["id"]
             replaced = True
             updates = {"name": title, "updated_at": stamp}
             if slot is not None:
                 updates["default_for_slot"] = slot
-            if _text(note) is not None:
-                updates["note"] = _text(note)
-            cleared = _clear_fields(updates, clear, CLEARABLE_MEAL_FIELDS)
+            blanked = []
+            if note is not None:
+                text = _text(note)
+                if text is None:
+                    blanked.append("note")
+                else:
+                    updates["note"] = text
+            cleared = _clear_fields(updates, clear, CLEARABLE_MEAL_FIELDS, blanked)
             assignments = ", ".join(f"{column} = ?" for column in updates)
             conn.execute(
                 f"UPDATE meals SET {assignments} WHERE id = ?", (*updates.values(), meal_id)
@@ -1354,8 +1375,7 @@ def save_meal(
         stored = _meal_out(conn, athlete_id, meal_id)
 
     result: dict[str, Any] = {"stored": stored, "replaced_items": replaced}
-    if cleared:
-        result["cleared_fields"] = cleared
+    result.update(_clear_notes(cleared, blanked, CLEARABLE_MEAL_FIELDS))
     return result
 
 
@@ -1803,9 +1823,7 @@ def edit_log_entry(
         "entry": _log_out(stored),
         "days": summaries,
     }
-    if cleared:
-        result["cleared_fields"] = cleared
-    result.update(_blank_text_note(blanked, CLEARABLE_LOG_ENTRY_FIELDS))
+    result.update(_clear_notes(cleared, blanked, CLEARABLE_LOG_ENTRY_FIELDS))
     return result
 
 
@@ -2206,7 +2224,7 @@ def _day_type_and_training_from_rows(
     # that a planned session and an imported ride are the same ride; guessing
     # wrong doubles a day's exercise calories and looks entirely plausible
     # afterwards, which is worse than refusing to file it. See
-    # `confirm_targets` and finding 8 of review round 8.
+    # `confirm_targets`.
     outstanding = [c for c in candidates if c["row"].get("linked_activity_id") not in activity_ids]
     outstanding_kcal = sum(c["kcal"] for c in outstanding)
     outstanding_names = [c["name"] for c in outstanding]
@@ -2238,7 +2256,10 @@ def _day_type_and_training_from_rows(
                 "id": row["id"],
                 "name": row.get("name"),
                 "sport": row.get("sport"),
-                "duration_s": row.get("duration_s"),
+                # Through `_positive`, same as `activity_seconds` above — a
+                # placeholder 0 or a bad negative duration must not print here
+                # as if it were a real reading.
+                "duration_s": _positive(row.get("duration_s")),
                 "calories": row.get("calories"),
             }
             for row in activities
@@ -2461,10 +2482,10 @@ def _suggest_one_for(
 ) -> dict:
     """`_suggest_one`, resolving its three dated inputs with their own query set.
 
-    The single-date path: one call from `suggest_targets` for a lone date, and
-    every call from `confirm_targets`, which recomputes at most a handful of
-    dates per call. `suggest_targets` over a `start`/`end` range and
-    `week_summary` use `_RangeHistory` instead, so a season does not pay for
+    The single-date path: one call from `suggest_targets` for a lone date.
+    `suggest_targets` over a `start`/`end` range, `week_summary`, and
+    `confirm_targets` (any number of dates) all use `_RangeHistory` instead,
+    so a season — or a multi-day `confirm_targets` call — does not pay for
     this query set once per day for the same handful of rows.
     """
     weight = _latest_weight(conn, athlete_id, day)
@@ -2716,8 +2737,8 @@ class _RangeHistory:
     query at a time turned a 120-day `week_summary` or `suggest_targets` into
     roughly six queries a day for the same handful of rows. Built once for an
     inclusive `[first, last]` range of ISO date strings; every lookup after
-    that is in memory. Single-date callers keep querying directly — see
-    `_suggest_one_for`.
+    that is in memory. `suggest_targets`' single-date path keeps querying
+    directly instead — see `_suggest_one_for`.
     """
 
     def __init__(self, conn: sqlite3.Connection, athlete_id: int, first: str, last: str) -> None:
@@ -3041,14 +3062,57 @@ def confirm_targets(
 
     with open_db() as conn:
         athlete = _ensure_athlete(conn, athlete_id)
+
+        # One `_RangeHistory` for every date in this call, rather than
+        # `_suggest_one_for`'s own weight/training/goal query set repeated per
+        # item — see `_RangeHistory`. The range it needs cannot be known until
+        # every date is parsed, and a malformed one has to reject that item
+        # alone rather than aborting the call, so dates are parsed in their
+        # own pass first; a date that fails here is filed in `rejected` and
+        # takes no further part. `_RangeHistory` also needs the day after the
+        # range's last date (its event lookahead), so date.max parses cleanly
+        # here but cannot be ranged over — that overflow is caught in this
+        # same pass, per item, rather than in the one `_RangeHistory` call
+        # below that would otherwise take every other date down with it.
+        parsed_days: dict[int, str] = {}
         for index, item in enumerate(requests):
             if not isinstance(item, dict):
                 rejected.append(
                     {"index": index, "reason": f"expected an object, got {type(item).__name__}"}
                 )
                 continue
+            raw_date = item.get("date") or item.get("date_str")
             try:
-                day = _today(item.get("date") or item.get("date_str")).isoformat()
+                parsed = _today(raw_date)
+                parsed + timedelta(days=1)
+            except (NutritionError, ValueError) as exc:
+                rejected.append({"index": index, "date": item.get("date"), "reason": str(exc)})
+                continue
+            except OverflowError:
+                rejected.append(
+                    {
+                        "index": index,
+                        "date": item.get("date"),
+                        "reason": (
+                            f"{raw_date} is the last representable date; a target needs the "
+                            "day after it too"
+                        ),
+                    }
+                )
+                continue
+            parsed_days[index] = parsed.isoformat()
+
+        history: _RangeHistory | None = None
+        if parsed_days:
+            history = _RangeHistory(
+                conn, athlete_id, min(parsed_days.values()), max(parsed_days.values())
+            )
+
+        for index, item in enumerate(requests):
+            if index not in parsed_days:
+                continue
+            day = parsed_days[index]
+            try:
                 item_protein = (
                     _number(item["protein_g_per_kg"], "protein_g_per_kg", PROTEIN_G_PER_KG_LIMITS)
                     if item.get("protein_g_per_kg") is not None
@@ -3068,11 +3132,14 @@ def confirm_targets(
                     if item.get("exercise_kcal_override") is not None
                     else default_exercise_override
                 )
-                suggestion = _suggest_one_for(
-                    conn,
-                    athlete_id,
+                if history is None:
+                    continue  # unreachable: `index in parsed_days` implies it was built above
+                suggestion = _suggest_one(
                     day,
                     athlete,
+                    history.weight(day),
+                    history.training(day),
+                    history.goal(day),
                     item_protein,
                     item_baseline,
                     item_override,
@@ -3094,12 +3161,12 @@ def confirm_targets(
                         f"{day}: {suggestion['missing_note']} Or pass kcal, protein_g and "
                         f"fiber_g explicitly to file a target anyway."
                     )
-                # Hoisted out of the gate branch below (round-9 finding 5,
-                # bullet c): a malformed `accept_summed_exercise` used to be
-                # read and validated only on a day the gate actually fired on,
-                # so `{"accept_summed_exercise": "ture"}` on a clean day was
-                # silently swallowed instead of refusing like every other
-                # malformed flag.
+                # Read and validated here, before the gate below rather than
+                # inside it, so a malformed `accept_summed_exercise` (e.g.
+                # `"ture"`) is refused on every day, not just the one where
+                # the gate happens to fire — a flag that only gets checked
+                # when it would matter is a flag whose spelling nobody ever
+                # finds out is wrong.
                 item_accept = _bool(
                     item.get("accept_summed_exercise"),
                     "accept_summed_exercise",
@@ -3113,14 +3180,14 @@ def confirm_targets(
                 # would file a doubled figure that looks entirely reasonable
                 # afterwards. `exercise_kcal_override` (source "override")
                 # replaces the sum outright, so it never reaches here — and
-                # neither does a day whose `kcal` is itself explicit (round-9
-                # finding 5, bullet a; corrected in the round after: the gate
-                # used to key off `all_explicit`, but `protein_g` and
-                # `fiber_g` never embed the summed figure — protein depends
-                # only on weight x protein_g_per_kg, fiber only on day_type —
-                # so a call giving `kcal` explicitly and leaving one of the
-                # other two to the suggestion was refused over a summed
-                # figure the row being filed does not contain).
+                # neither does a day whose `kcal` is itself explicit: `kcal`
+                # is the only one of the three filed values that can embed
+                # the summed figure — `protein_g` depends only on weight x
+                # protein_g_per_kg, `fiber_g` only on day_type — so the gate
+                # keys off `kcal` alone rather than requiring all three to be
+                # explicit, and a call that gives `kcal` while leaving
+                # `protein_g`/`fiber_g` to the suggestion is not refused over
+                # a summed figure the row being filed does not contain.
                 exercise_source = (suggestion.get("working") or {}).get("exercise_source")
                 accepted_summed_exercise = False
                 summed_exercise = exercise_source == "imported_activity+planned_workout"
@@ -3140,9 +3207,9 @@ def confirm_targets(
                         )
                     # The note built from this further down only makes sense
                     # when the summed figure is actually what gets filed —
-                    # the gate above now only fires when `kcal` is NOT
-                    # explicit, so reaching here always means the sum is what
-                    # gets stored (round-9 finding 5, bullet b).
+                    # the gate above only fires when `kcal` is NOT explicit,
+                    # so reaching here always means the sum is what gets
+                    # stored.
                     accepted_summed_exercise = True
                 base = suggestion.get(
                     "suggested",
@@ -3214,9 +3281,10 @@ def confirm_targets(
                     # No suggestion existed to override — `base` above is the
                     # placeholder {"kcal": 0, "protein_g": 0, "fiber_g": 0}
                     # used only so the fallback lookups below have something
-                    # to read, not a real figure. Reporting it under
-                    # "overrode" claimed a 0/0/0 suggestion that was never
-                    # computed (round-9, below the cap).
+                    # to read, not a real figure, so it is never reported
+                    # under "overrode": that would claim a 0/0/0 suggestion
+                    # was computed and then overridden, when nothing was
+                    # computed at all.
                     entry["overrode_note"] = (
                         f"No suggestion existed for {day} to compare against "
                         f"({suggestion['missing_note']}) — every value filed was given "
@@ -3234,6 +3302,14 @@ def confirm_targets(
                 stored.append(entry)
             except (NutritionError, ValueError) as exc:
                 rejected.append({"index": index, "date": item.get("date"), "reason": str(exc)})
+
+        # Date parsing and the per-item loop each append to `rejected` in
+        # their own pass, so a date that failed in the first pass and an item
+        # that failed in the second would otherwise come back out of index
+        # order — sorted here so a caller who reads `rejections[i]` alongside
+        # `requests[i]` sees the two agree regardless of which pass rejected
+        # which index.
+        rejected.sort(key=lambda entry: entry["index"])
 
     result: dict[str, Any] = {
         "stored": len(stored),

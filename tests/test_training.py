@@ -15,6 +15,7 @@ from cycling_mcp.training import (
     BLOCK_CLASSES,
     KNOWN_DURATION_VERDICTS,
     KNOWN_VERDICTS,
+    _positive,
     classify_block,
     compare_block,
     compute_activity_load,
@@ -24,6 +25,7 @@ from cycling_mcp.training import (
     ordinal,
     power_tss,
     power_zones,
+    real_number,
     whole_number,
 )
 
@@ -183,6 +185,30 @@ def test_avg_hr_of_thirty_is_a_real_measurement_not_eaten_by_the_guard():
     load = compute_activity_load({"duration_s": 3600, "avg_hr": 30}, None, 170)
     assert load.tss is not None
     assert load.method == "hr"
+
+
+# --------------------------------------------------------------------------
+# _positive treats a non-number as "this row does not say", not a crash
+# --------------------------------------------------------------------------
+
+
+def test_positive_treats_a_non_number_and_a_bool_as_no_measurement():
+    """The measured columns have no STRICT/CHECK constraint, so a hand-edited
+    export restored through `import_data` can leave text or a bool sitting in
+    one. A bare `value > 0` on either raises `TypeError` and takes down every
+    listing that touches the row; `_positive` must read both the same way it
+    reads a stored zero."""
+    assert _positive("n/a") is None
+    assert _positive(True) is None
+    assert _positive([1]) is None
+    assert _positive(None) is None
+    assert _positive(0) is None
+    assert _positive(-1) is None
+
+
+def test_positive_just_outside_the_non_number_guard_is_a_real_measurement():
+    assert _positive(1) == 1
+    assert _positive(0.5) == 0.5
 
 
 # --------------------------------------------------------------------------
@@ -495,3 +521,25 @@ def test_whole_number_accepts_a_negative_int_leaving_range_checks_to_callers():
     """Whole-number-ness only — the minimum (limit >= 1) and range (rpe
     1-10) are each caller's own business, not this function's."""
     assert whole_number(-5, "linked_activity_id") == -5
+
+
+def test_real_number_refuses_nan_and_inf_naming_the_field():
+    """SQLite binds a stored NaN as NULL, so an unguarded NaN erases whatever a
+    field held — and an unguarded Infinity serialises to invalid JSON on the
+    way back out. Both spellings pydantic's lax float type accepts over the
+    wire (the strings 'nan'/'inf') must refuse the same way a literal float
+    does."""
+    with pytest.raises(ValueError, match="distance_km"):
+        real_number("nan", "distance_km")
+    with pytest.raises(ValueError, match="x"):
+        real_number(float("inf"), "x")
+    with pytest.raises(ValueError, match="x"):
+        real_number("-inf", "x")
+
+
+def test_real_number_accepts_a_large_finite_value_and_a_negative_one():
+    """Just outside the finiteness guard: a large-but-finite value and a
+    negative value are both genuine numbers — range checks stay the caller's
+    business, not this function's."""
+    assert real_number("1e308", "x") == 1e308
+    assert real_number(-1.5, "x") == -1.5

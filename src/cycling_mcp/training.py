@@ -14,6 +14,7 @@ knowing how it was made.
 
 from __future__ import annotations
 
+import math
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import date, timedelta
@@ -307,7 +308,7 @@ def _text(value: Any) -> str | None:
     return text or None
 
 
-def _positive(value: float | None) -> float | None:
+def _positive(value: Any) -> float | None:
     """A duration (or other measured quantity) that is really one, or None.
 
     Null, zero and negative are the same answer — "this row does not say" —
@@ -316,8 +317,23 @@ def _positive(value: float | None) -> float | None:
     real measurement: a lap with no power meter reads `avg_power` as 0, not
     absent, and comparing that against a target reported it as "under" rather
     than as unverifiable.
+
+    A non-number is the same answer too, not a crash. The measured columns
+    carry no STRICT/CHECK constraint, so text can land in one — an export
+    hand-edited and restored through `import_data` — and "this row does not
+    say" is the right read for that cell exactly as it is for a stored zero: a
+    bare `value > 0` on a string would take down every listing that touches
+    the row (`list_activities`, `compute_load`, `compliance_report`,
+    `link_activity`, `import_activity_laps`) with a raw TypeError instead of
+    reporting the one row as unmeasured. Booleans are excluded explicitly —
+    `True > 0` is `True` in Python, and a stray boolean in a measured column
+    is not a measurement either.
     """
-    return value if value is not None and value > 0 else None
+    return (
+        value
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
+        else None
+    )
 
 
 def plural(count: int, noun: str) -> str:
@@ -386,6 +402,21 @@ def one_of(value: Any, allowed: tuple[str, ...], what: str) -> str | None:
     raise ValueError(f"{what} must be one of {list(allowed)}, got {value!r}")
 
 
+def caller_fields(columns: Any, storage: dict[str, str | None]) -> list[str]:
+    """The `updated_fields` of an update response, in the caller's vocabulary.
+
+    An update stages storage columns — `aliases_json`, `name_key`, `spec_json` —
+    and a response that names them names something the caller never passed,
+    cannot pass back to `clear`, and cannot find on any read surface. `storage`
+    maps each such column to the parameter it came from, or to `None` when it
+    is bookkeeping that rides along with a field already reported (`name_key`
+    beside `name`). Shared so coach and nutrition cannot drift on it again: the
+    leak was fixed one column at a time twice before this existed.
+    """
+    names = {storage.get(column, column) for column in columns}
+    return sorted(name for name in names if name is not None)
+
+
 def whole_number(value: Any, what: str) -> int:
     """A genuine whole number, refused rather than silently mangled.
 
@@ -434,26 +465,42 @@ def whole_number(value: Any, what: str) -> int:
 def real_number(value: Any, what: str) -> float:
     """The float twin of `whole_number`, shared for the same reason.
 
-    `float([1])` is a bare `TypeError`, which is not in `server._coach`'s
-    catch tuple, so every tool that called `float()` directly on its own
-    argument crashed across the MCP boundary instead of refusing — height,
-    both FTP spellings, the three HR fields, an event's distance and
-    elevation, some of them one line from a call site that had already been
-    fixed. `OverflowError` is in the tuple, but a pasted 400-digit JSON
-    integer reaching `float()` deserves the same named refusal a list gets,
-    not the backstop. Booleans are refused for `whole_number`'s reason:
-    `float(True)` is a quiet `1.0`, and not every caller has a range check
-    tight enough to notice (an event's distance has none at all).
+    Refuses, naming `what` and the value exactly as given:
 
-    Range checks stay each caller's business. Raises a plain `ValueError`;
-    each caller re-raises it as its own refusal type.
+    - anything `float()` cannot parse, or that overflows in the attempt —
+      `None`, a list, a 400-digit pasted JSON integer — as a bare
+      `TypeError`/`ValueError`/`OverflowError` would escape past whichever
+      in-process caller is not ready to catch it (a dict item built from an
+      untyped payload, or a direct call from another pure function's tests).
+      Over MCP, pydantic types every numeric tool argument as `float` and
+      refuses a list before the tool body runs, so this path is reachable
+      only in-process, not from the wire.
+    - a `bool`: `float(True)` is a quiet `1.0`, and not every caller has a
+      range check tight enough to notice (an event's distance has none at
+      all). Pydantic's lax `float` type does the same silent conversion over
+      MCP, so a wire-supplied `distance_km=True` still reaches the database
+      as `1.0` — this guard closes the in-process path only.
+    - a non-finite value — `nan`, `inf`, `-inf` — whether given as those
+      floats or as the strings pydantic's lax float type accepts over the
+      wire (`'nan'`, `'Infinity'`). This is the one check that closes a real
+      wire path: SQLite binds a stored `NaN` as `NULL`, so an unguarded NaN
+      silently erased whatever a field held, and an unguarded Infinity
+      serialised to invalid JSON on the way back out.
+
+    Range checks stay each caller's business — an event's `distance_km` and
+    `elevation_m` are additionally checked non-negative by their own caller,
+    `coach._non_negative`. Raises a plain `ValueError`; each caller
+    re-raises it as its own refusal type.
     """
     if isinstance(value, bool):
         raise ValueError(f"{what} must be a number, got {value!r}")
     try:
-        return float(value)
+        number = float(value)
     except (TypeError, ValueError, OverflowError):
         raise ValueError(f"{what} must be a number, got {value!r}") from None
+    if not math.isfinite(number):
+        raise ValueError(f"{what} must be a finite number, got {value!r}")
+    return number
 
 
 def compute_activity_load(

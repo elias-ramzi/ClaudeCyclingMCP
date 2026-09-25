@@ -49,9 +49,34 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   eve always withholds the goal's adjustment; since round 7's sign-aware fix that is true only of a
   deficit — a gain goal's surplus is applied in full on those days, because under-fuelling is the
   risk there, not over-fuelling.
+- **`confirm_targets` resolves every date in a call from one `_RangeHistory` instead of its own
+  weight/training/goal query set per item.** It used to call `_suggest_one_for` once per item — the
+  same per-day query set `_RangeHistory` exists to replace elsewhere — so a `days` list of a few
+  dozen paid for that query set once per date for the same handful of rows. Every date is now parsed
+  in its own pass first, so a malformed one is rejected by index without needing the range it would
+  otherwise have to fit into, and one `_RangeHistory` is built over the dates that did parse (skipped
+  entirely when none did) before the per-item loop runs. `_suggest_one_for` is now called only from
+  `suggest_targets`' own single-date path; its docstring, and `_RangeHistory`'s, are corrected to
+  say so.
 
 ### Fixed
 
+- **A re-sync carrying Garmin's placeholder zeros no longer overwrites a stored measurement.**
+  `normalize_activity`/`normalize_lap` now fold a non-positive `duration_s`, `moving_duration_s`,
+  `avg_hr`, `max_hr`, `avg_power`, `max_power` or `normalized_power` to `None`
+  (`_PLACEHOLDER_ZERO_FIELDS`) before the row reaches the null-preserving import merge. Every
+  reader already treated a stored `0` there as "no measurement" via `_positive`; the merge did not,
+  so a thin re-sync — Garmin's own summaries and manual entries write `0` for a channel they did
+  not record — silently blanked a richer value an earlier, more detailed payload had stored.
+  `distance_m`, `elevation_gain_m` and `calories` (and, on a lap, `avg_cadence`) are deliberately
+  excluded: a trainer ride can genuinely log `0` there.
+- **`_positive` no longer crashes every listing on a non-numeric stored value.** The measured
+  columns carry no `STRICT`/`CHECK` constraint, so a hand-edited export restored through
+  `import_data` can leave text (or a stray bool) sitting in one; `value > 0` on a string raised a
+  bare `TypeError` outside `_coach`'s catch tuple, taking down `list_activities`, `compute_load`,
+  `compliance_report`, `link_activity` and `import_activity_laps` alike. `_positive` now returns
+  `None` for anything that is not a real `int`/`float` (bools excluded, since `True > 0` is `True`
+  in Python), reading it the same way it already reads a stored zero: "this row does not say."
 - **A non-finite or unstorable number in a Garmin import rejects that row by name, never the
   batch.** `1e999` in a pasted payload parses silently to `inf`, so `calories: inf` imported as
   `ok: true` and turned every downstream kcal sum infinite; a 400-digit JSON integer, or a finite
@@ -60,11 +85,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   naming the field and the value; lap values fold to None instead, because laps are never rejected.
   A decimal-comma figure (`232,5`) still parses, and a large-but-finite value still imports.
 - **`normalize_lap`'s `avg_hr`/`max_hr` no longer lose SQLite's own largest storable integer.** The
-  activity path already range-checks an int payload value as itself rather than through
-  `round(_number(value))` (see the 0.3.0 entry above); the lap path had the identical float
-  round-trip — `float(2**63 - 1)` rounds up to `2**63`, one float-ulp over SQLite's signed-64-bit
-  `INTEGER` max — silently thinning the largest storable `avg_hr`/`max_hr` to `None` instead of
-  storing it. Both call sites now agree.
+  activity path already range-checks an int payload value as itself rather than through the float
+  round-trip (see the "names the value the payload actually sent" entry below, in this same
+  section); the lap path had the identical float round-trip — `float(2**63 - 1)` rounds up to
+  `2**63`, one float-ulp over SQLite's signed-64-bit `INTEGER` max — silently thinning the largest
+  storable `avg_hr`/`max_hr` to `None` instead of storing it. Both call sites now agree.
 - **A placeholder zero from a no-strap or no-meter ride is no longer shown as a measurement.**
   `compliance_report`'s `actual` normalized/average power and average HR, and `compare_block`'s
   per-lap average HR, now route through `_positive` — `avg_hr: 0` used to sit beside a `reason`
@@ -75,17 +100,29 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `_positive` before choosing a method, so `avg_hr: -150` or `avg_power: -50` makes that method
   unavailable and the ride falls through to the next one, or to the existing null-TSS-with-reason
   path — a stored `avg_power: -50` against a real FTP used to score a confident TSS with intensity
-  factor -0.2. Every display surface that projects an activity row now agrees with this: a new
-  `_activity_out` wrapper routes `avg_hr`/`max_hr`/`avg_power`/`max_power`/`normalized_power`
-  through `_positive` at every `_project(row, _ACTIVITY_OUT_FIELDS)` call site (`list_activities`,
+  factor -0.2. Every display surface that projects an activity row now agrees with this: a
+  `_activity_out` wrapper routes `duration_s`/`moving_duration_s`/`avg_hr`/`max_hr`/`avg_power`/
+  `max_power`/`normalized_power` (the guarded fields — `_ACTIVITY_GUARDED_FIELDS`) through
+  `_positive` at every `_project(row, _ACTIVITY_OUT_FIELDS)` call site (`list_activities`,
   `link_activity`, `import_activities`, `annotate_activity`, and the rest), `compute_load`'s
   hand-built rows do the same, and `compliance_report`'s summary sentence now agrees with its own
-  `actual` dict instead of printing a raw negative wattage ("rode ... at -50 W"). The same defect
-  existed one level down, at the two surfaces that echo a stored *lap* rather than an activity: a
-  new `_lap_out` wrapper routes a lap's `avg_power`/`max_power`/`normalized_power`/`avg_hr`/`max_hr`
-  through `_positive` at both `import_activity_laps` and `compliance_report`'s `laps`, leaving
-  `duration_s` (and the rest of the non-measured fields) raw so `laps_missing_duration` and the
-  overshoot/shortfall check keep seeing the stored value.
+  `actual` dict instead of printing a raw negative wattage ("rode ... at -50 W") or a raw negative
+  duration ("rode ... at -1:59:00"). `_activity_out` also recomputes `flags` from that same
+  projection via `row_flags`, rather than reading back the `flags_json` stored at import time: a
+  row imported before this guard existed, or restored by `import_data` from an export taken before
+  it, can carry a placeholder in a guarded field beside a flag list computed when there was nothing
+  to flag, and the flags now agree with the nulled fields on every read no matter when the row was
+  written. `flags_json` is still written at import time and unaffected by this — `export_data` and
+  the merge diff in `import_activities` still read that stored snapshot, so a legacy row's first
+  re-sync still reports `changed_fields: ["flags_json"]`, a true change to the stored row now that
+  its flags can be computed correctly. The same defect existed one level down, at the two surfaces
+  that echo a stored *lap* rather than an activity: a `_lap_out` wrapper routes a lap's
+  `duration_s`/`moving_duration_s`/`avg_power`/`max_power`/`normalized_power`/`avg_hr`/`max_hr`
+  (`_LAP_GUARDED_FIELDS`) through `_positive` at both `import_activity_laps` and
+  `compliance_report`'s `laps`. `distance_m`/`elevation_gain_m` stay raw because `0` there can be a
+  real trainer datum, and `avg_cadence` stays raw because nothing scores it. `laps_missing_duration`
+  and the overshoot/shortfall check read the now-guarded `duration_s`, and their own `_positive`
+  call over it is idempotent.
 - **Retracting a legacy zero finish time reverts the race's status, from every angle now.**
   Round 8 fixed the `retracted_fields` gate's truthiness bug; `no_result_left` right beside it still
   read truthiness, so `record_race_result(id, clear=["debrief"])` against a legacy row carrying
@@ -95,33 +132,54 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   empty-string `debrief` (this server never writes one — blank text is skipped) now counts as a
   surviving result too, so clearing the other fields off such a row keeps its status; the
   conservative direction, matching the retracted-fields convention.
-- **Unlinking a session that was pushed no longer claims it was never sent — and now says so from a
-  recorded fact, not a guess.** `link_activity` records `pre_link_status` (schema v7) — the exact
-  status it auto-completed a session FROM — and `update_planned_workout`'s unlink revert reads it
-  back directly instead of re-deriving a guess from `pushed_to`, which could not tell "never pushed"
-  apart from "pushed, then walked back to `planned`" (`pushed_to` lingers; it is not clearable), and
-  could not see a status changed by hand after the link. A row linked before v7 has no recorded
-  value and falls back to the old `pushed_to` inference — reading the value the *current* call is
-  itself staging, not the pre-update row, so `update_planned_workout(pushed_to="garmin",
-  clear=["linked_activity_id"])` in one call sees its own new `pushed_to` — and
-  `status_reverted_note` is softened to say the status was inferred rather than recorded.
-  `pre_link_status` is now cleared whenever `linked_activity_id` is cleared, not only on the
-  auto-revert branch — an unlink that passed `status` explicitly used to leave the recorded value
-  behind, stale evidence a later link-then-unlink cycle with no explicit status could read back
-  under the stronger "recorded" wording it no longer supported. It is also left out of
-  `updated_fields`: no read surface exposes the column, so naming it there told a caller nothing
-  they could act on.
-- **A blank text field no longer erases what it touches in the nutrition layer.**
-  `update_ingredient(note="")` (and `portion_label`) and `edit_log_entry(note="")` used to write
-  NULL over the stored value with nothing in the response saying so; a blank is now skipped and
-  named in `ignored_blank_fields`, so `clear=[...]` stays the only path to a NULL. `save_meal` on
-  a brand-new name now refuses the value-plus-clear contradiction with the identical message the
-  existing-meal branch raises, instead of storing the value and ignoring the clear.
+- **Unlinking a session no longer reverses a status set by hand, and unlinking one that was pushed
+  no longer claims it was never sent.** `link_activity` records `pre_link_status` (schema v7) — the
+  exact status it auto-completed a session FROM — only on the branch that actually auto-completes;
+  a re-link that only corrects which ride is attached (already `completed`, or deliberately
+  `skipped`/`missed`) leaves it untouched. `update_planned_workout` now nulls it the moment a caller
+  passes `status` explicitly, in that same call or any earlier one, since a hand-set status
+  supersedes whatever the link recorded. The unlink revert (clearing `linked_activity_id` with no
+  explicit `status`) now fires only when `pre_link_status` is still non-NULL — meaning "this link
+  auto-completed the session and nothing has written status since" — and reads it back directly
+  instead of re-deriving a guess from `pushed_to`, which could not tell "never pushed" apart from
+  "pushed, then walked back to `planned`" (`pushed_to` lingers; it is not clearable). When
+  `pre_link_status` is NULL — the row predates the column, or a hand status write already consumed
+  it — the revert does not fire at all: `completed` is kept and the response says so in the new
+  `status_kept_note`, rather than falling back to the old `pushed_to` inference, which could not
+  tell either of those cases apart from a normal auto-completed link and reverted a status the
+  athlete had set on purpose. `pre_link_status` is still cleared whenever `linked_activity_id` is
+  cleared, whether or not the revert fires, and is still left out of `updated_fields`: no read
+  surface exposes the column, so naming it there told a caller nothing they could act on.
+- **A blank text field no longer erases what it touches in the nutrition layer, and every nutrition
+  update tool now reports a clear the same way the coach tools do.** `update_ingredient(note="")`
+  (and `portion_label`) and `edit_log_entry(note="")` used to write NULL over the stored value with
+  nothing in the response saying so; a blank is now skipped and named in `ignored_blank_fields`, so
+  `clear=[...]` stays the only path to a NULL. `save_meal` on a brand-new name now refuses the
+  value-plus-clear contradiction with the identical message the existing-meal branch raises, instead
+  of storing the value and ignoring the clear — and, on an *existing* meal, `save_meal(note="")` now
+  reports the ignored blank in `ignored_blank_fields` too, the one update path in this server that
+  used to leave it silent. `update_ingredient`, `save_meal` and `edit_log_entry` all report a clear
+  through `cleared_fields`/`cleared_note` now — the same pair `coach.update_event` and its siblings
+  return, via a `_clear_notes(cleared, blanked, clearable)` forwarder rather than each tool
+  hand-threading the two calls it wraps.
 - **`log_meal` override zeros: the contradiction is refused, the omission is simpler.**
   `{"grams": 200, "portions": 0}` is refused as both-given rather than silently read as an
   omission, and `portions: 0` omits an ingredient without requiring it to carry a stored default
   portion — `_quantity` grew `allow_zero`, used by the override loop and nothing else, so a stray
   `grams: 0` everywhere else still reads as "someone forgot the weight".
+- **`nutrition._number` is rebuilt on `training.real_number`, closing the bool and NaN/Infinity
+  gaps `add_ingredients` had on every macro field.** `add_ingredients` items are untyped dicts, so
+  a pasted `{"fiber_100g": false, "default_portion_g": true}` reached `float()` intact and stored
+  as a silent `0.0`/`1.0` instead of being refused; all three required macros given as `False`
+  inserted a zero-calorie row with no warning. Every numeric ingredient field now refuses a bool or
+  a non-finite value by name, the same guarantee `training.real_number` gives `coach.py`'s fields.
+  `_quantity`'s own bool guards for `log_meal` overrides' `grams`/`portions` are removed as
+  redundant — `_number` now refuses them one level down. The "two agreeing zeros" branch in
+  `_quantity` (grams and portions both `0`, meaning "leave this ingredient out today" under
+  `allow_zero`) compared the raw override values, so `{"grams": "0", "portions": 0}` — a model
+  writes `'0'` as a string in an untyped override dict as often as a literal `0` — was refused as a
+  contradiction while `{"grams": 0, "portions": 0}` was accepted; both sides are now coerced
+  through `_number` before the comparison.
 - **`list_activities`' `limit` coercion is refused, not crashed or silently truncated.**
   `limit=None` was already a refusal naming the field rather than a bare `TypeError` outside
   `_coach`'s handler set; `limit=float("inf")` raised an `OverflowError` — inside `_coach`'s catch
@@ -139,6 +197,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`max(1, int(limit))`: `None` escaped as a bare `TypeError`, `float("inf")` fell to `_coach`'s
   `OverflowError` backstop with no field named, `1.9`/`True`/`0`/`-1` coerced silently) and is now
   refused the same way, as a `NutritionError`.
+  Of the refusals above, only the upper bound is reachable from MCP; the rest are reachable from an
+  in-process caller. `limit` is typed `int` in the tool schema, so pydantic refuses `None`, a list,
+  `1.9`, `0.5` and `inf` before `list_activities` runs at all, and lax-converts `True` to `1`
+  rather than raising.
 - **The same unfixed whole-number defect survived one function over, twice, in `coach.py`:
   `annotate_activity`'s `rpe`, `update_profile`'s `birth_year`, and `update_planned_workout`'s
   `linked_activity_id` each did a bare `int(value)`.** `rpe=True` stored as `1` (the exact
@@ -146,9 +208,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   wrong RPE that looks entirely reasonable and feeds straight into coaching judgement — and
   `rpe=[1]` escaped as a bare `TypeError` outside `_coach`'s catch tuple while `rpe=float("inf")`
   fell to its `OverflowError` backstop with no field named. `birth_year=[1]` and
-  `linked_activity_id=[1]` had the same bare-`TypeError` escape.
+  `linked_activity_id=[1]` had the same bare-`TypeError` escape. These paths — list, bool, `9.7`,
+  `inf` — are reachable from an in-process caller (a test, or other code importing the module
+  directly), not from MCP: pydantic types each of these as `int`, refuses a list, a fractional float
+  and `inf` before the tool body runs, and lax-converts `True` to `1` rather than raising.
   All four now refuse through one extracted coercer, `training.whole_number` (wrapped as
-  `coach._whole_number` / already-existing `nutrition._coerce_limit`), rather than each caller
+  `coach._whole_number` / the new `nutrition._coerce_limit`), rather than each caller
   growing its own copy — `list_activities`' `limit` and `search_ingredients`' `limit` route through
   it too. The coercer only guarantees a genuine whole number; the minimum-of-1 and
   SQLite-int64-upper-bound checks stay with `list_activities`/`search_ingredients`, since a minimum
@@ -162,24 +227,50 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `coach._real_number`), the float twin of `whole_number`; `log_weight` — whose inline guard was
   the original of the shape — is refactored onto it rather than surviving as a ninth copy.
   Booleans are refused too: `distance_km=True` used to store a silent 1 km, since distance has no
-  range check to catch `float(True)`.
+  range check to catch `float(True)`. The list/bool paths here are reachable from an in-process
+  caller, not from MCP: every one of these arguments is typed `float` in the tool schema, so
+  pydantic refuses a list before the tool body runs, and lax-converts `True` to `1.0` rather than
+  raising — a wire-supplied bool distance is not caught at this boundary. `real_number` also now
+  refuses `nan`/`inf`/`-inf`, including the strings pydantic's lax float type accepts over the
+  wire (`'nan'`, `'Infinity'`) — this path **is** reachable from MCP, since SQLite binds a stored
+  NaN as `NULL`: `update_event(id, distance_km='nan')` used to silently null a stored distance
+  through a field `clear` does not even cover. `add_event`/`update_event` also now refuse a
+  negative `distance_km` or `elevation_m` by name, which had no range check at all before.
 - **`row_flags` reads through the placeholder rule the read surfaces apply.** After this round
   routed the `_activity_out` projection through `_positive`, a ride imported with `avgPower: -50`
   showed `avg_power: null` beside `flags: []` in the same response dict — and with average power
   but placeholder NP, `no_normalized_power` claimed "average power is usable" while the projection
   denied it. `duration_s`, `avg_power` and `normalized_power` now pass through `_positive` before
-  the flag tests, so the flags and the nulled fields tell one story about one row.
+  the flag tests, so the flags and the nulled fields tell one story about one row — true for power
+  *and* duration now, and true for a row stored before this rule existed too: `_activity_out`
+  recomputes `flags` from the current row on every read rather than trusting the `flags_json`
+  column, so a legacy row's flags agree with its nulled fields immediately, without waiting on a
+  re-sync to refresh the stored snapshot.
 - **`import_activities`' `flags_note` now explains `no_utc_time`** (the ride has nothing to break
   ties against same-date rides), and `get_form`'s unscored warning describes what is actually
   counted — a ride capped out of the run-up is excluded, as the round-7 cap already made true.
-- **A blank or empty `aliases` on `update_ingredient` no longer erases every stored alias.**
-  `update_ingredient(aliases="")` (or `aliases=[]`) used to re-serialise straight to `[]` with
-  nothing in the response saying so — the same blank-erases-stored-value defect round 8 fixed for
-  `note`/`portion_label`, alive one field over, and every future `log_food`/`search_ingredients`
-  lookup by that alias then refused with near-matches. A blank is now skipped and reported in
-  `ignored_blank_fields`, and `aliases` is added to `CLEARABLE_INGREDIENT_FIELDS` —
-  `clear=["aliases"]` is now the one deliberate path to an empty alias list, the same as every
-  other clearable field.
+- **A blank or empty `aliases` on `update_ingredient` no longer erases every stored alias, its
+  `updated_fields` no longer names the storage column, and its blank note no longer describes a
+  list as text.** `update_ingredient(aliases="")` (or `aliases=[]`) used to re-serialise straight to
+  `[]` with nothing in the response saying so — the same blank-erases-stored-value defect round 8
+  fixed for `note`/`portion_label`, alive one field over, and every future
+  `log_food`/`search_ingredients` lookup by that alias then refused with near-matches. A blank is
+  now skipped and reported in `ignored_blank_fields`, and `aliases` is added to
+  `CLEARABLE_INGREDIENT_FIELDS` — `clear=["aliases"]` is now the one deliberate path to an empty
+  alias list, the same as every other clearable field. `updated_fields` reported `["aliases_json"]`
+  for a value change — `aliases_json` is the storage column, an implementation detail of this table
+  that told a caller nothing about the field they actually asked for — and now reports `["aliases"]`
+  instead, matching `cleared_fields`. A rename likewise reported `["name", "name_key"]`; `name_key`
+  is the folded lookup column that rides along with `name`, and is no longer named (a deliberate
+  change to the committed `test_update_ingredient_new_name_of_x_still_renames` pin). The blank note itself said "aliases was given as empty text",
+  which misdescribes a list; the shared `_blank_phrase` both layers use is now shape-neutral ("given
+  empty") rather than assuming every blank field is text.
+  Both the `update_ingredient` tool's description in server.py and the served `tools/list` now say
+  `aliases` is clearable, where they used to list the clearable fields without it and say a name
+  outside that set is refused — a model reading only the description had no way to know aliases
+  could be emptied at all.
+  `coach.log_weight`'s own coercer comment, which narrated its own refactor onto
+  `training.real_number` rather than saying anything a future reader needs, is removed as noise.
 - **A blank `new_name` on `update_ingredient` no longer reports a rename that never happened.**
   `new_name="  "` folds away inside the shared field validator, which then falls back to the
   ingredient's existing name — so `name`/`name_key` came back in `updated_fields` unchanged, and
@@ -214,12 +305,38 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   definition" was false for this one case. Unequal values (`{"grams": 0, "portions": 1}`) are still
   refused as a genuine conflict, and every caller outside `log_meal`'s override loop is unaffected.
 - **A Garmin import's out-of-range `avg_hr`/`max_hr` refusal now names the value the payload
-  actually sent, and no longer rejects SQLite's own largest storable integer.** The message used
-  to report `round(_number(value))` — a float round-trip that rounds `2**63 - 1` (exactly SQLite's
-  signed-64-bit `INTEGER` max) up to `2**63`, one float-ulp over the line, rejecting the very value
-  the guard exists to admit. An int payload value is now range-checked as itself; the reason string
-  now names `values[field]` as given, not the rounded float, since the two can differ by more than
-  rounding once a value is this large.
+  actually sent, and no longer rejects SQLite's own largest storable integer.** The range check
+  used to test `round(number)` — the float `_number` returns — against the boundary: that float
+  round-trip rounds `2**63 - 1` (exactly SQLite's signed-64-bit `INTEGER` max) up to `2**63`, one
+  float-ulp over the line, rejecting the very value the guard exists to admit. The refusal message
+  reported `number` — the float `_number` returned, not the int the payload sent — which can differ
+  from what the payload actually sent once a value is this large. An int payload value is now range-checked as itself
+  rather than through the float round-trip, and the reason string now names `values[field]` as
+  given.
+- **No update response names a storage column in `updated_fields`.** `update_planned_workout(id,
+  spec=...)` reported `["spec_json", "warnings_json"]` — the two columns a spec is stored in, neither
+  a name the caller passed — and now reports `["spec"]`. Both layers now build `updated_fields`
+  through one shared `training.caller_fields`, which maps each storage column to the parameter it
+  came from (or drops it as bookkeeping), so the leak cannot be fixed one column at a time again.
+- **`cleared_note` no longer calls every cleared field "text".** It said "the only way to empty a
+  stored text field; blank text is ignored" — now also emitted for `clear=["aliases"]` (a list),
+  `default_for_slot` (an enum) and `linked_activity_id` (an id). It now reads "the only way to empty
+  a stored field; a blank value is ignored". nutrition's now-unused `_blank_text_note` forwarder is
+  removed.
+- **An event's negative-distance refusal quotes the value as given** (`got '-1'`, not the coerced
+  `got -1.0`), and `compute_load`'s `activity_ids` go through `whole_number` rather than a bare
+  `int()`: `[[7]]` was a bare `TypeError` past `_coach`'s catch tuple and `[7.9]` silently selected
+  activity 7 (in-process only — the tool schema types the list `list[int]`).
+- **The test suite can no longer touch the real database.** `tests/test_stdio_contract.py`'s plain
+  `client` fixture and `tests/test_server_tools.py` set no database path, so `server_info` opened
+  `~/.claude-cycling/coach.db` read-only and its `-shm` file changed on every run. A session-wide
+  autouse fixture in `tests/conftest.py` now points `CLAUDE_CYCLING_DB` at a scratch path before any
+  test runs; a test's own `monkeypatch.setenv` still wins.
+- **`import_data`'s `schema_version` is coerced by name, not by a bare `int()`.** `int([7])` is a
+  bare `TypeError` past `_coach`'s catch tuple; `int(True)` silently read as schema v1; `int(7.9)`
+  silently truncated to v7. `schema_version` now goes through `training.whole_number`, so a
+  malformed value refuses naming the field, and a payload with no `schema_version` key is still
+  treated as v0 the same as before.
 
 ## [0.3.0] - 2026-08-24
 
