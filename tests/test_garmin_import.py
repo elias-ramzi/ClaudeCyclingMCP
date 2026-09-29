@@ -294,14 +294,18 @@ def test_a_measurement_of_one_survives_normalisation():
     assert row["avg_hr"] == 1
 
 
-def test_a_zero_distance_elevation_and_calories_stay_raw():
-    """The deliberate boundary: these three can be a real trainer datum, so
-    the placeholder fold does not touch them."""
+def test_a_zero_distance_and_elevation_stay_raw_but_zero_calories_fold():
+    """Distance and elevation can be a real trainer datum, so the placeholder
+    fold does not touch them; calories is folded because its only computing
+    reader already reads a stored 0 as no figure."""
     row, reason = normalize_activity({**RIDE, "distance": 0, "elevationGain": 0, "calories": 0})
     assert reason is None
     assert row["distance_m"] == 0.0
     assert row["elevation_gain_m"] == 0.0
-    assert row["calories"] == 0.0
+    assert row["calories"] is None
+
+    row, _ = normalize_activity({**RIDE, "calories": 1})
+    assert row["calories"] == 1.0
 
 
 def test_a_zero_lap_measurement_normalises_to_none_and_one_survives():

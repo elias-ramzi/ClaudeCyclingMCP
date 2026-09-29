@@ -41,6 +41,7 @@ from .training import caller_fields as _caller_fields
 from .training import one_of as _training_one_of
 from .training import plural as _plural
 from .training import real_number as _training_real_number
+from .training import row_id as _training_row_id
 from .training import whole_number as _training_whole_number
 
 GENDERS = ("male", "female", "other")
@@ -78,9 +79,8 @@ DEFAULT_FIBER_G = 30.0
 
 #: The three knobs `suggest_targets` and `confirm_targets` both take, named
 #: once rather than written out at every `_number` call in either function.
-#: These three ranges used to be six separate literals across the two
-#: functions — the exact class of drift a lockstep parity test now pins
-#: against, one divergence between two copies of the same range.
+#: One literal per range, shared by both functions, so the two cannot diverge;
+#: a lockstep parity test pins that.
 PROTEIN_G_PER_KG_LIMITS = (0.5, 4.0)
 BASELINE_FACTOR_LIMITS = (1.0, 2.5)
 EXERCISE_KCAL_OVERRIDE_LIMITS = (0.0, 15000.0)
@@ -109,6 +109,8 @@ MAX_RANGE_DAYS = 120
 KCAL_100G_LIMITS = (0.0, 900.0)
 MACRO_100G_LIMITS = (0.0, 100.0)
 GRAMS_LIMITS = (0.0, 5000.0)
+PACKAGE_PRICE_LIMITS = (0.0, 10000.0)
+PACKAGE_WEIGHT_G_LIMITS = (0.0, 100000.0)
 RATE_KG_PER_WEEK_LIMITS = (-2.0, 2.0)
 #: Faster than this and the loss is water and muscle, not fat. Stored anyway —
 #: refusing an athlete's stated goal helps nobody — but said out loud.
@@ -208,8 +210,14 @@ CLEARABLE_INGREDIENT_FIELDS = (
     "note",
 )
 #: `update_ingredient`'s storage columns, named back for `updated_fields`
-#: (see `training.caller_fields`): `name_key` rides along with `name`.
-_INGREDIENT_STORAGE_COLUMNS: dict[str, str | None] = {"aliases_json": "aliases", "name_key": None}
+#: (see `training.caller_fields`): `name` is the caller's `new_name` — `name`
+#: itself is the parameter that says which ingredient — and `name_key` rides
+#: along with it.
+_INGREDIENT_STORAGE_COLUMNS: dict[str, str | None] = {
+    "aliases_json": "aliases",
+    "name": "new_name",
+    "name_key": None,
+}
 
 
 class NutritionError(ValueError):
@@ -246,7 +254,7 @@ def _number(value: Any, what: str, limits: tuple[float, float] | None = None) ->
     `training.real_number`, which this wraps as a `NutritionError` the same
     way `coach._real_number` wraps it as a `CoachError`. That gives the bool
     refusal for free: `add_ingredients` items are untyped dicts, so a
-    spreadsheet paste's `fiber_100g: false` used to reach `float()` intact and
+    spreadsheet paste's `fiber_100g: false` would reach `float()` intact and
     store as a quiet `0.0` instead of being refused by name. `limits` — the
     per-100 g and per-portion ranges — stays this module's own business, on
     top of what `real_number` guarantees.
@@ -288,6 +296,15 @@ def _coerce_limit(value: Any) -> int:
     if number < 1:
         raise NutritionError(f"limit must be at least 1, got {value!r}")
     return number
+
+
+def _row_id(value: Any, what: str) -> int:
+    """See `training.row_id`: a value that can be a row id, or a
+    `NutritionError` naming the field and the value exactly as given."""
+    try:
+        return _training_row_id(value, what)
+    except ValueError as exc:
+        raise NutritionError(str(exc)) from exc
 
 
 def _one_of(value: Any, allowed: tuple[str, ...], what: str) -> str | None:
@@ -405,6 +422,17 @@ def _range(start: str, end: str) -> tuple[date, date]:
             f"Ask for a shorter range."
         )
     return first, last
+
+
+def _next_day(day: str) -> str | None:
+    """The ISO date after `day`, or None at the last representable date.
+
+    A day-before-a-race lookup needs it, and `date.max + timedelta(days=1)`
+    raises an `OverflowError` that names no field. Nothing can sit after the
+    last date, so None is the honest answer, not a refusal.
+    """
+    parsed = parse_date(day, "date")
+    return None if parsed == date.max else (parsed + timedelta(days=1)).isoformat()
 
 
 def _ensure_athlete(conn: sqlite3.Connection, athlete_id: int) -> dict:
@@ -583,10 +611,12 @@ def _ingredient_fields(item: dict, existing: dict | None = None) -> tuple[dict, 
                 continue
             fields[column] = text
     if item.get("package_price") is not None:
-        fields["package_price"] = _number(item["package_price"], "package_price", (0.0, 10000.0))
+        fields["package_price"] = _number(
+            item["package_price"], "package_price", PACKAGE_PRICE_LIMITS
+        )
     if item.get("package_weight_g") is not None:
         fields["package_weight_g"] = _number(
-            item["package_weight_g"], "package_weight_g", (0.0, 100000.0)
+            item["package_weight_g"], "package_weight_g", PACKAGE_WEIGHT_G_LIMITS
         )
     if item.get("counts_toward_protein") is not None:
         fields["counts_toward_protein"] = (
@@ -914,6 +944,21 @@ def _suggestions(query: str, rows: list[dict], limit: int = 5) -> list[dict]:
     ]
 
 
+def _is_row_id(text: str) -> bool:
+    """Whether a string is a row id rather than a name.
+
+    `str.isdigit` is Unicode-wide ("²" is a digit) while `int()` reads Arabic-Indic
+    digits ("٣" is 3), so the two disagree on exactly the inputs that must not
+    resolve an id: one crashes with a message naming nothing, the other silently
+    logs somebody else's ingredient. Anything not plain ASCII falls through to the
+    name path and its near-match refusal. The length is bounded too: no SQLite rowid
+    has more than 19 digits, and `int()` raises a bare `ValueError` past 4300, which
+    no per-entry `NutritionError` handler would catch.
+    """
+    stripped = text.strip()
+    return len(stripped) <= 19 and stripped.isascii() and stripped.isdigit()
+
+
 def resolve_ingredient(rows: list[dict], query: Any) -> dict:
     """One ingredient from a typed name or an id — exactly, or a refusal.
 
@@ -929,7 +974,7 @@ def resolve_ingredient(rows: list[dict], query: Any) -> dict:
     """
     if isinstance(query, bool):
         raise NutritionError(f"{query!r} is not an ingredient reference")
-    if isinstance(query, int) or (isinstance(query, str) and query.strip().isdigit()):
+    if isinstance(query, int) or (isinstance(query, str) and _is_row_id(query)):
         wanted = int(query)
         for row in rows:
             if row["id"] == wanted:
@@ -1047,6 +1092,15 @@ def macros_for(row: dict, grams: float) -> dict:
     return out
 
 
+def _is_zero(value: Any) -> bool:
+    if isinstance(value, bool):
+        return False
+    try:
+        return float(value) == 0
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
 def _quantity(entry: dict, ingredient: dict, allow_zero: bool = False) -> float:
     """Grams from either `grams` or `portions`, or a refusal that says which.
 
@@ -1062,32 +1116,26 @@ def _quantity(entry: dict, ingredient: dict, allow_zero: bool = False) -> float:
     `allow_zero` is `log_meal`'s override loop, and only it: there a `0` is
     the one meaningful zero this module has — "leave this ingredient out
     today" — and it has to be recognised without ever reaching a bare `<= 0`
-    refusal. The both-given contradiction is checked first regardless, so
-    `{"grams": 200, "portions": 0}` is still refused rather than read as an
-    override of zero — except `{"grams": 0, "portions": 0}` itself, which is
-    not a contradiction to begin with: both spellings already mean the same
-    "leave it out" under `allow_zero`, so two agreeing zeros return `0.0`
-    rather than being told they disagree. A model writes `"0"` as a string
-    exactly as often as a literal `0` in these untyped override dicts, so
-    both sides are coerced through `_number` before the comparison — an
-    `entry["grams"] == entry["portions"] == 0` on the raw values told
-    `{"grams": "0", "portions": 0}` they disagreed when the numbers they
-    named did not. Otherwise, only a single coerced-to-zero field returns
-    `0.0`, and on the portions path it returns before the no-default-portion
-    refusal — omitting an ingredient must not require it to carry a stored
-    portion size. Every caller that is not that loop leaves `allow_zero` at
-    its default, so a stray `grams: 0` elsewhere still reads as "someone
-    forgot the weight", not as an instruction. `grams`/`portions` bools are
-    refused by `_number` itself, one level down.
+    refusal. When both spellings are given they are refused as a contradiction
+    before either value is coerced, so the caller is told about the
+    contradiction rather than about whichever value happens to be out of range
+    first. The one exception is two agreeing zeros under `allow_zero`: both
+    spellings already mean "leave it out". A model writes `"0"` as a string as
+    often as a literal `0` in these untyped override dicts, so a zero is
+    judged by the number it names (`"0"`, `0.0`), while a bool or an
+    unparsable value is never a zero. Otherwise, only a single
+    coerced-to-zero field returns `0.0`, and on the portions path it returns
+    before the no-default-portion refusal — omitting an ingredient must not
+    require it to carry a stored portion size. Every caller that is not that
+    loop leaves `allow_zero` at its default, so a stray `grams: 0` elsewhere
+    still reads as "someone forgot the weight", not as an instruction. A
+    single-value bool is refused by `_number` one level down.
     """
     grams = entry.get("grams")
     portions = entry.get("portions")
     if grams is not None and portions is not None:
-        if allow_zero:
-            grams_value = _number(grams, f"{ingredient['name']}: grams", GRAMS_LIMITS)
-            portions_value = _number(portions, f"{ingredient['name']}: portions", (0.0, 100.0))
-            if grams_value == 0 and portions_value == 0:
-                return 0.0
+        if allow_zero and _is_zero(grams) and _is_zero(portions):
+            return 0.0
         raise NutritionError(
             f"{ingredient['name']}: give grams or portions, not both — they disagree by "
             f"definition when the portion is not exactly that many grams."
@@ -1407,12 +1455,22 @@ def delete_meal(meal: Any, athlete_id: int = DEFAULT_ATHLETE_ID) -> dict:
     return result
 
 
-def _meal_out(conn: sqlite3.Connection, athlete_id: int, meal_id: int) -> dict:
-    """One meal with its items and their macros, computed from current rows."""
+def _meal_out(
+    conn: sqlite3.Connection,
+    athlete_id: int,
+    meal_id: int,
+    rows: dict[int, dict] | None = None,
+) -> dict:
+    """One meal with its items and their macros, computed from current rows.
+
+    `rows` is the athlete's ingredient table keyed by id, for a caller that
+    renders several meals and should read it once rather than per meal.
+    """
     meal = _dict(conn.execute("SELECT * FROM meals WHERE id = ?", (meal_id,)).fetchone())
     if meal is None:
         raise NutritionError(f"no meal with id {meal_id}")
-    rows = {row["id"]: row for row in _load_ingredients(conn, athlete_id)}
+    if rows is None:
+        rows = {row["id"]: row for row in _load_ingredients(conn, athlete_id)}
     items: list[dict] = []
     for item in conn.execute(
         "SELECT * FROM meal_items WHERE meal_id = ? ORDER BY position", (meal_id,)
@@ -1449,7 +1507,8 @@ def list_meals(athlete_id: int = DEFAULT_ATHLETE_ID) -> dict:
                 "SELECT id FROM meals WHERE athlete_id = ? ORDER BY name", (athlete_id,)
             )
         ]
-        meals = [_meal_out(conn, athlete_id, meal_id) for meal_id in ids]
+        rows = {row["id"]: row for row in _load_ingredients(conn, athlete_id)}
+        meals = [_meal_out(conn, athlete_id, meal_id, rows) for meal_id in ids]
     return {
         "meals": meals,
         "count": len(meals),
@@ -1471,7 +1530,7 @@ def _resolve_meal(conn: sqlite3.Connection, athlete_id: int, reference: Any) -> 
         # have id 1, expanded and logged, not a refusal. See
         # `resolve_ingredient`, which already guards this the same way.
         raise NutritionError(f"{reference!r} is not a meal reference")
-    if isinstance(reference, int) or (isinstance(reference, str) and reference.strip().isdigit()):
+    if isinstance(reference, int) or (isinstance(reference, str) and _is_row_id(reference)):
         wanted = int(reference)
         for row in rows:
             if row["id"] == wanted:
@@ -1633,8 +1692,8 @@ def log_meal(
             # An explicit zero is "leave it out today" — the one meaning a
             # zero quantity has anywhere in this module. `_quantity`'s
             # `allow_zero` recognises it on whichever of grams/portions was
-            # given, but still refuses the both-given contradiction first and
-            # a bool before ever coercing it — see `_quantity`'s docstring.
+            # given, but refuses the both-given pair as a contradiction before
+            # coercing either value — see `_quantity`'s docstring.
             overridden[ingredient["id"]] = _quantity(item, ingredient, allow_zero=True)
 
         items = [
@@ -1740,6 +1799,7 @@ def edit_log_entry(
     see `coach._stage_text`. A frozen log row still has one path to a real
     NULL: `clear=["note"]`.
     """
+    entry_id = _row_id(entry_id, "entry_id")
     with open_db() as conn:
         row = _dict(
             conn.execute(
@@ -1819,7 +1879,21 @@ def edit_log_entry(
         summaries = {day: _day_summary(conn, athlete_id, day) for day in days}
 
     result: dict[str, Any] = {
-        "updated_fields": sorted(updates),
+        # The macros and cost are derived from the one quantity the caller passed, so
+        # only that parameter is named; the map is per call because which one it was
+        # varies.
+        "updated_fields": _caller_fields(
+            updates,
+            {
+                "kcal": None,
+                "protein_g": None,
+                "fiber_g": None,
+                "carbs_g": None,
+                "fat_g": None,
+                "cost": None,
+                "grams": "portions" if portions is not None else "grams",
+            },
+        ),
         "entry": _log_out(stored),
         "days": summaries,
     }
@@ -1829,6 +1903,7 @@ def edit_log_entry(
 
 def delete_log_entry(entry_id: int, athlete_id: int = DEFAULT_ATHLETE_ID) -> dict:
     """Remove one logged entry. Returns what was removed and the day it left behind."""
+    entry_id = _row_id(entry_id, "entry_id")
     with open_db() as conn:
         row = _dict(
             conn.execute(
@@ -2260,7 +2335,9 @@ def _day_type_and_training_from_rows(
                 # placeholder 0 or a bad negative duration must not print here
                 # as if it were a real reading.
                 "duration_s": _positive(row.get("duration_s")),
-                "calories": row.get("calories"),
+                # Through `_positive` too: a legacy stored 0 is "no figure", the
+                # same as the total above reads it, not a measured zero.
+                "calories": _positive(row.get("calories")),
             }
             for row in activities
         ],
@@ -2299,8 +2376,8 @@ def _day_type_and_training(conn: sqlite3.Connection, athlete_id: int, day: str) 
         )
     ]
     on_day = _event_on(conn, athlete_id, day)
-    tomorrow = (parse_date(day, "date") + timedelta(days=1)).isoformat()
-    next_day = _event_on(conn, athlete_id, tomorrow)
+    tomorrow = _next_day(day)
+    next_day = _event_on(conn, athlete_id, tomorrow) if tomorrow else None
     return _day_type_and_training_from_rows(day, activities, planned, on_day, next_day)
 
 
@@ -2471,38 +2548,6 @@ def mifflin_st_jeor(weight_kg: float, height_cm: float, age_years: int, gender: 
     return base - 78.0
 
 
-def _suggest_one_for(
-    conn: sqlite3.Connection,
-    athlete_id: int,
-    day: str,
-    athlete: dict,
-    protein_g_per_kg: float,
-    baseline_factor: float,
-    exercise_kcal_override: float | None,
-) -> dict:
-    """`_suggest_one`, resolving its three dated inputs with their own query set.
-
-    The single-date path: one call from `suggest_targets` for a lone date.
-    `suggest_targets` over a `start`/`end` range, `week_summary`, and
-    `confirm_targets` (any number of dates) all use `_RangeHistory` instead,
-    so a season — or a multi-day `confirm_targets` call — does not pay for
-    this query set once per day for the same handful of rows.
-    """
-    weight = _latest_weight(conn, athlete_id, day)
-    training = _day_type_and_training(conn, athlete_id, day)
-    goal = _active_goal(conn, athlete_id, day)
-    return _suggest_one(
-        day,
-        athlete,
-        weight,
-        training,
-        goal,
-        protein_g_per_kg,
-        baseline_factor,
-        exercise_kcal_override,
-    )
-
-
 def _suggest_one(
     day: str,
     athlete: dict,
@@ -2521,8 +2566,7 @@ def _suggest_one(
 
     Takes its three dated inputs already resolved, rather than a connection
     and a date, so a range of days can resolve them all from one batch of
-    queries (`_RangeHistory`) instead of one query set per day — see
-    `_suggest_one_for` for the single-date path that still queries directly.
+    queries (`_RangeHistory`) instead of one query set per day.
     """
     missing: list[str] = []
     if weight is None:
@@ -2737,11 +2781,22 @@ class _RangeHistory:
     query at a time turned a 120-day `week_summary` or `suggest_targets` into
     roughly six queries a day for the same handful of rows. Built once for an
     inclusive `[first, last]` range of ISO date strings; every lookup after
-    that is in memory. `suggest_targets`' single-date path keeps querying
-    directly instead — see `_suggest_one_for`.
+    that is in memory.
+
+    `with_log=False` skips the food log and stored targets, for a caller that
+    never reads them: `confirm_targets` files targets from weight, goal and
+    training alone, and loading a year of eating for that is pure waste.
     """
 
-    def __init__(self, conn: sqlite3.Connection, athlete_id: int, first: str, last: str) -> None:
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        athlete_id: int,
+        first: str,
+        last: str,
+        with_log: bool = True,
+    ) -> None:
+        self._with_log = with_log
         self._weight_rows = [
             _dict(row) or {}
             for row in conn.execute(
@@ -2776,7 +2831,7 @@ class _RangeHistory:
             record = _dict(row) or {}
             self._planned.setdefault(record["scheduled_date"], []).append(record)
 
-        lookahead = (parse_date(last, "end") + timedelta(days=1)).isoformat()
+        lookahead = _next_day(last) or last
         self._events: dict[str, dict] = {}
         for row in conn.execute(
             f"SELECT * FROM events WHERE athlete_id = ? AND event_date BETWEEN ? AND ? "
@@ -2789,13 +2844,15 @@ class _RangeHistory:
             self._events.setdefault(record["event_date"], record)
 
         self._food_log: dict[str, list[dict]] = {}
+        self._targets: dict[str, dict] = {}
+        if not with_log:
+            return
         for row in conn.execute(
             "SELECT * FROM food_log WHERE athlete_id = ? AND log_date BETWEEN ? AND ? ORDER BY id",
             (athlete_id, first, last),
         ):
             record = _log_out(_dict(row) or {})
             self._food_log.setdefault(record["log_date"], []).append(record)
-        self._targets: dict[str, dict] = {}
         for row in conn.execute(
             "SELECT * FROM daily_targets WHERE athlete_id = ? AND target_date BETWEEN ? AND ?",
             (athlete_id, first, last),
@@ -2821,20 +2878,28 @@ class _RangeHistory:
 
     def training(self, day: str) -> dict:
         """See `_day_type_and_training`: the same rules, over the rows read once."""
-        tomorrow = (parse_date(day, "date") + timedelta(days=1)).isoformat()
+        tomorrow = _next_day(day)
         return _day_type_and_training_from_rows(
             day,
             self._activities.get(day, []),
             self._planned.get(day, []),
             self._events.get(day),
-            self._events.get(tomorrow),
+            self._events.get(tomorrow) if tomorrow else None,
         )
 
     def food_log(self, day: str) -> list[dict]:
+        self._require_log()
         return self._food_log.get(day, [])
 
     def targets(self, day: str) -> dict | None:
+        self._require_log()
         return self._targets.get(day)
+
+    def _require_log(self) -> None:
+        # An empty answer from a history that never loaded the log would read as
+        # "nothing eaten", so asking is a programming error, not a refusal.
+        if not self._with_log:
+            raise RuntimeError("this _RangeHistory was built with_log=False")
 
 
 def suggest_targets(
@@ -2906,27 +2971,22 @@ def suggest_targets(
 
     with open_db() as conn:
         athlete = _ensure_athlete(conn, athlete_id)
-        if start and end:
-            # One batch of queries for the whole range, not one query set per
-            # day — see `_RangeHistory`.
-            history = _RangeHistory(conn, athlete_id, days[0], days[-1])
-            suggestions = [
-                _suggest_one(
-                    day,
-                    athlete,
-                    history.weight(day),
-                    history.training(day),
-                    history.goal(day),
-                    per_kg,
-                    factor,
-                    override,
-                )
-                for day in days
-            ]
-        else:
-            suggestions = [
-                _suggest_one_for(conn, athlete_id, days[0], athlete, per_kg, factor, override)
-            ]
+        # One batch of queries for the whole range, not one query set per
+        # day — see `_RangeHistory`. A single date is a range of one.
+        history = _RangeHistory(conn, athlete_id, days[0], days[-1])
+        suggestions = [
+            _suggest_one(
+                day,
+                athlete,
+                history.weight(day),
+                history.training(day),
+                history.goal(day),
+                per_kg,
+                factor,
+                override,
+            )
+            for day in days
+        ]
 
     usable = [item for item in suggestions if "suggested" in item]
     result: dict[str, Any] = {
@@ -3063,17 +3123,10 @@ def confirm_targets(
     with open_db() as conn:
         athlete = _ensure_athlete(conn, athlete_id)
 
-        # One `_RangeHistory` for every date in this call, rather than
-        # `_suggest_one_for`'s own weight/training/goal query set repeated per
-        # item — see `_RangeHistory`. The range it needs cannot be known until
-        # every date is parsed, and a malformed one has to reject that item
-        # alone rather than aborting the call, so dates are parsed in their
-        # own pass first; a date that fails here is filed in `rejected` and
-        # takes no further part. `_RangeHistory` also needs the day after the
-        # range's last date (its event lookahead), so date.max parses cleanly
-        # here but cannot be ranged over — that overflow is caught in this
-        # same pass, per item, rather than in the one `_RangeHistory` call
-        # below that would otherwise take every other date down with it.
+        # A malformed date has to reject that item alone rather than abort the
+        # call, so dates are parsed in their own pass first; a date that fails
+        # here is filed in `rejected` and takes no further part. `NutritionError`
+        # is a `ValueError`, so this catches this module's own refusal too.
         parsed_days: dict[int, str] = {}
         for index, item in enumerate(requests):
             if not isinstance(item, dict):
@@ -3081,37 +3134,35 @@ def confirm_targets(
                     {"index": index, "reason": f"expected an object, got {type(item).__name__}"}
                 )
                 continue
-            raw_date = item.get("date") or item.get("date_str")
             try:
-                parsed = _today(raw_date)
-                parsed + timedelta(days=1)
-            except (NutritionError, ValueError) as exc:
+                parsed = _today(item.get("date") or item.get("date_str"))
+            except ValueError as exc:
                 rejected.append({"index": index, "date": item.get("date"), "reason": str(exc)})
-                continue
-            except OverflowError:
-                rejected.append(
-                    {
-                        "index": index,
-                        "date": item.get("date"),
-                        "reason": (
-                            f"{raw_date} is the last representable date; a target needs the "
-                            "day after it too"
-                        ),
-                    }
-                )
                 continue
             parsed_days[index] = parsed.isoformat()
 
-        history: _RangeHistory | None = None
-        if parsed_days:
-            history = _RangeHistory(
-                conn, athlete_id, min(parsed_days.values()), max(parsed_days.values())
-            )
+        # One `_RangeHistory` per window of at most `MAX_RANGE_DAYS` days, not
+        # one over every date: "today plus a correction from last year" would
+        # otherwise read every activity, planned workout and event in between.
+        # Confirming never reads the food log or the stored targets, so no
+        # window loads them.
+        windows: list[list[str]] = []
+        for day in sorted(set(parsed_days.values())):
+            opened = date.fromisoformat(windows[-1][0]) if windows else None
+            if opened is not None and (date.fromisoformat(day) - opened).days < MAX_RANGE_DAYS:
+                windows[-1].append(day)
+            else:
+                windows.append([day])
+        history_for: dict[str, _RangeHistory] = {}
+        for members in windows:
+            shared = _RangeHistory(conn, athlete_id, members[0], members[-1], with_log=False)
+            history_for.update(dict.fromkeys(members, shared))
 
         for index, item in enumerate(requests):
             if index not in parsed_days:
                 continue
             day = parsed_days[index]
+            history = history_for[day]
             try:
                 item_protein = (
                     _number(item["protein_g_per_kg"], "protein_g_per_kg", PROTEIN_G_PER_KG_LIMITS)
@@ -3132,8 +3183,6 @@ def confirm_targets(
                     if item.get("exercise_kcal_override") is not None
                     else default_exercise_override
                 )
-                if history is None:
-                    continue  # unreachable: `index in parsed_days` implies it was built above
                 suggestion = _suggest_one(
                     day,
                     athlete,
@@ -3300,7 +3349,8 @@ def confirm_targets(
                         f"accept_summed_exercise=true rather than linked."
                     )
                 stored.append(entry)
-            except (NutritionError, ValueError) as exc:
+            # NutritionError is a ValueError subclass, so this covers this module's refusals.
+            except ValueError as exc:
                 rejected.append({"index": index, "date": item.get("date"), "reason": str(exc)})
 
         # Date parsing and the per-item loop each append to `rejected` in
@@ -3366,7 +3416,10 @@ def _weight_trend(
     Fewer than two weigh-ins in the window is not a trend, and it is reported
     as not being one rather than as zero.
     """
-    reach = (first - timedelta(days=WEIGHT_TREND_WINDOW_DAYS - 1)).isoformat()
+    # Compare durations before subtracting: `first - timedelta(...)` overflows within
+    # a window's length of date.min, before any clamp could run.
+    lookback = timedelta(days=WEIGHT_TREND_WINDOW_DAYS - 1)
+    reach = (date.min if (first - date.min) < lookback else first - lookback).isoformat()
     rows = [
         (row["effective_date"], float(row["value_kg"]))
         for row in conn.execute(

@@ -510,12 +510,34 @@ def _migrate_7_pre_link_status() -> list[str]:
     claiming the workout was never sent anywhere. Recording the real value at
     link time removes the guess entirely.
 
-    NULL means the unlink does not revert: either the row predates this
-    column, or a status written by hand since the link has already cleared
-    it. Either way there is nothing recorded to revert to, so the caller
-    keeps the current status and says so rather than guessing.
+    NULL means there is no recorded status to revert to, and an unlink keeps
+    the current one. It is NULL after a link that did not auto-complete (the
+    session was already completed, skipped or missed), after any unlink, on a
+    row that was never linked, on a row that predates this column, and after
+    any status written by hand. A `pushed_to` written while the session is
+    linked upgrades a recorded `planned` to `pushed` — a session on a platform
+    was sent — so the record always describes the session's state as of the
+    unlink, not only as of the link.
     """
     return ["ALTER TABLE planned_workouts ADD COLUMN pre_link_status TEXT"]
+
+
+def _migrate_8_pre_result_status() -> list[str]:
+    """`events.pre_result_status`: the status `record_race_result` auto-
+    completed an event FROM, so a full retraction of the result can revert only
+    a completion a result produced.
+
+    Without it the retraction had nothing to tell a race a result completed
+    apart from one `add_event`'s past-date default completed (no result was ever
+    involved) or one a hand status write completed; reverting all of them would
+    list a race that ran four weeks ago as upcoming.
+
+    NULL means there is no recorded status to revert to: the row predates the
+    column, the event was completed by `add_event`'s default or a hand status
+    write, or a retraction already consumed the record. The retraction then
+    keeps `completed` and says so.
+    """
+    return ["ALTER TABLE events ADD COLUMN pre_result_status TEXT"]
 
 
 MIGRATIONS: list[tuple[int, Callable[[], list[str]]]] = [
@@ -526,6 +548,7 @@ MIGRATIONS: list[tuple[int, Callable[[], list[str]]]] = [
     (5, _migrate_5_food_log_nullable_macros),
     (6, _migrate_6_food_log_sequence),
     (7, _migrate_7_pre_link_status),
+    (8, _migrate_8_pre_result_status),
 ]
 
 CURRENT_SCHEMA_VERSION = MIGRATIONS[-1][0]

@@ -24,6 +24,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Schema v8**: `events.pre_result_status` records the status `record_race_result` auto-completed an
+  event FROM, so a full retraction reverts only a completion a result produced — see Fixed, below.
 - **Schema v7**: `planned_workouts.pre_link_status` records the status `link_activity` auto-completed
   a session FROM, so unlinking it can revert to a recorded fact — see Fixed, below.
 - **Schema v6, and a `sqlite_sequence` guard in `migrate()` itself.** Migration 5's table rebuild
@@ -49,18 +51,179 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   eve always withholds the goal's adjustment; since round 7's sign-aware fix that is true only of a
   deficit — a gain goal's surplus is applied in full on those days, because under-fuelling is the
   risk there, not over-fuelling.
-- **`confirm_targets` resolves every date in a call from one `_RangeHistory` instead of its own
-  weight/training/goal query set per item.** It used to call `_suggest_one_for` once per item — the
-  same per-day query set `_RangeHistory` exists to replace elsewhere — so a `days` list of a few
-  dozen paid for that query set once per date for the same handful of rows. Every date is now parsed
-  in its own pass first, so a malformed one is rejected by index without needing the range it would
-  otherwise have to fit into, and one `_RangeHistory` is built over the dates that did parse (skipped
-  entirely when none did) before the per-item loop runs. `_suggest_one_for` is now called only from
-  `suggest_targets`' own single-date path; its docstring, and `_RangeHistory`'s, are corrected to
-  say so.
+- **`confirm_targets` resolves its dates from `_RangeHistory` windows instead of its own
+  weight/training/goal query set per item, and never loads the log.** Every date is parsed in its
+  own pass first, so a malformed one is rejected by index. The parsed dates are sorted and grouped
+  into windows of at most `MAX_RANGE_DAYS` days, one history per window: dates 119 days apart share
+  one, 120 apart get two, so "today plus a correction from last year" no longer reads every
+  activity, planned workout and event in between. The histories are built with `with_log=False`,
+  which skips the food log and stored targets that confirming never reads, and makes
+  `food_log()`/`targets()` raise `RuntimeError` on such a history. `suggest_targets`' single-date
+  path is now a `_RangeHistory` of one day, and `_suggest_one_for` is gone.
+- **The last representable date no longer needs a special case.** `9999-12-31` has no next day, so
+  the event lookahead and the race-eve lookup use `_next_day`, which returns `None` there. The
+  `confirm_targets` refusal "is the last representable date; a target needs the day after it too" is
+  removed and `test_confirm_targets_rejects_the_last_representable_date_per_item` is rewritten as
+  `test_confirm_targets_stores_the_last_representable_date`, because the date is now stored. The first
+  representable date is covered the same way: `_weight_trend` compares durations before subtracting
+  its lookback, so `week_summary` starting within a week of `0001-01-01` no longer raises a bare
+  "date value out of range".
+- **`_blank_phrase` and `_cleared_note` agree their verbs through `training.agree`** instead of
+  hand-rolling `was`/`were` and `hold`/`holds`; the wording is unchanged. `list_meals` reads the
+  ingredient table once for all meals instead of once per meal.
 
 ### Fixed
 
+- **A non-ASCII digit no longer resolves, or crashes, an ingredient or meal reference.**
+  `str.isdigit` is Unicode-wide and `int()` reads Arabic-Indic digits, so `"²"` raised a bare
+  `ValueError` that took the whole `log_food` batch down with a message naming neither entry nor
+  field, and `"٣"` silently logged ingredient id 3 (`log_meal("١")` resolved meal 1). Both
+  references now go through `_is_row_id` — plain ASCII digits, at most 19 of them (no rowid is
+  longer, and `int()` raises a bare `ValueError` past 4300) — and everything else falls through to
+  the name path and its near-match refusal. `"3"`, `" 3 "` and `3` still resolve an id.
+- **`log_meal`'s override refuses the both-given contradiction before coercing either value.**
+  `{grams: 50, portions: 200}` said "portions of 200 is outside 0-100" and only then, once fixed,
+  "not both"; `{grams: -1, portions: 1}` and `{grams: "abc", portions: 1}` failed on the value the
+  contradiction made moot. Two agreeing zeros (`"0"`, `0.0`) still mean "leave it out"; a bool or an
+  unparsable value is never a zero. The `_quantity` docstring and the `log_meal` comment that said
+  this was already so now say it accurately.
+- **`edit_log_entry` and `update_ingredient` report the parameter the caller passed.**
+  `edit_log_entry(id, portions=2)` reported `["carbs_g", "cost", "fat_g", "fiber_g", "grams", "kcal",
+  "protein_g"]` — no `portions`, and the derived macros as if they were edits — and now reports
+  `["portions"]`; `update_ingredient(new_name=...)` reported `["name"]` while a blank `new_name` was
+  named `new_name` in `ignored_blank_fields`, and now reports `["new_name"]`. The test that pinned
+  `updated_fields == ["name"]` for a rename is flipped to `["new_name"]` deliberately.
+- **`import_data` validates the numeric cells it restores, and its refusals are raised.** A
+  hand-edited export restored with `force=true` used to put anything into the tables the round-10
+  readers do not guard: `ingredients.kcal_100g = "n/a"` escaped as a bare `TypeError` from
+  `macros_for` (outside `_coach`'s catch), `-60` froze a negative calorie count into the food log,
+  a text or negative `ftp_history.value_watts` took down `get_zones`/`get_profile` or printed a
+  `"0--33 W"` zone, a text `weight_history.value_kg` broke `suggest_targets`, and text in
+  `package_price`, `birth_year` or `height_cm` surfaced as an opaque "could not convert string".
+  `_validate_restore` now checks every measured column of `athlete` (`height_cm`, `birth_year`),
+  `ftp_history`, `weight_history`, `hr_history`, `events.finish_time_s`, `nutrition_goals`
+  (target and milestone weight, rate), `ingredients`, `meal_items.grams`, `food_log` and
+  `daily_targets` (table in `_RESTORE_NUMERIC_COLUMNS`) on the payload alone, before the database
+  is opened, and refuses the first bad cell as `tables.<table>[<i>].<column>` — so "nothing was
+  deleted" is structural. Ranges are the ones the write tools enforce; the food log and daily
+  targets take a floor of 0 only, because no single ceiling fits both an estimate and a
+  5000 g ingredient log. A NOT NULL column that is null or absent is refused by name too, rather
+  than failing inside the transaction after the delete sweep. The checked number is what gets
+  inserted: `float()` and `int()` accept full-width digits and underscores that SQLite's column
+  affinity leaves as TEXT, so binding the raw cell stored text that then raised a bare `TypeError`
+  on every read. The row-shape checks moved up out of the transaction with it. Deliberately
+  lenient: `events.finish_time_s` is checked for type and finiteness, and bounded only by SQLite's
+  signed 64-bit range (past it the driver raises without naming a cell), because every pre-0.3.0
+  export can hold a `0` or negative placeholder there and the read side already treats it as
+  absent; refusing the restore over one would lose the whole database. The literal ranges became
+  constants (`HEIGHT_LIMITS_CM`, `BIRTH_YEAR_FLOOR`, `nutrition.PACKAGE_PRICE_LIMITS`,
+  `nutrition.PACKAGE_WEIGHT_G_LIMITS`). `import_data`'s three returned refusals (digest mismatch,
+  newer schema, non-empty without `force`) are now raised as `CoachError` like every other
+  refusal, so they arrive as `ok: false` rather than `ok: true, restored: false`; the
+  `restored: false` and `existing_counts` shapes are gone, and the per-table counts ride in the
+  non-empty refusal's message. The three tests that pinned the old shape
+  (`test_a_restore_refuses_a_non_empty_database_by_default`,
+  `test_a_restore_refuses_a_payload_that_does_not_match_its_digest`,
+  `test_a_restore_from_a_newer_schema_is_refused`) were rewritten to `pytest.raises(CoachError)`
+  deliberately.
+- **`get_form`'s `seed_ctl` / `seed_atl` are validated.** Pydantic's lax float passed `"nan"` and
+  `"inf"`, and `form_series` stepped the NaN through every day: `ok: true` with `ctl: NaN, tsb: NaN`
+  on each point (invalid JSON), while `-500` walked a plausible negative series. Both seeds now go
+  through `_real_number` and must lie in 0-`MAX_FORM_SEED` (300, well above any human CTL), refused
+  by name with the value as given.
+- **Prose corrected where it claimed wire-unreachability wrongly.** The `limit` refusals: the floor
+  is reachable over MCP (`limit: int` has no `ge`), not only the upper bound; the coercer entry
+  now lists `log_hr`'s figures as `int`-typed; `real_number`'s docstring and its changelog entry
+  say the list/bool refusals are wire-reachable through untyped dict items (`add_ingredients`,
+  `log_food`, `log_meal`, `save_meal`); the `got '-1'` claim for an event's negative distance is
+  qualified to in-process string callers.
+- **An unlink's `status_reverted_note` no longer says `link_activity` set the reverted-to status.**
+  After a push written post-link upgrades the record, the reverted status can be `pushed`, which
+  `link_activity` never set; the note now says "the status it held before the link (a push written
+  after the link counts)". The pinned "the same way link_activity set it, undone" assertion is
+  rewritten to match.
+- **A full retraction reverts a race to `upcoming` only when a result completed it.**
+  `record_race_result(clear=[...all three...])` reverted *any* `completed` event to `upcoming`,
+  including one `add_event`'s past-date default had completed with no result behind it (a race four
+  weeks ago then listed as upcoming, counted by `get_profile`, under a note claiming a result had
+  completed it) and one completed by a hand `update_event(status=...)` or an explicit `status` on
+  `record_race_result` itself. `record_race_result` now records the status it auto-completed an
+  event FROM in `events.pre_result_status` (schema v8); any hand status write consumes the record;
+  the retraction reverts only when it is still there, and otherwise keeps `completed` and says so in
+  the new `status_kept_note`. The column is bookkeeping, stripped from every read surface and from
+  `updated_fields`. `updated_fields` on both event tools is now in the caller's vocabulary
+  (`record_race_result(finish_time="4:00:00")` reported `finish_time_s`); `clear=["finish_time_s"]`
+  still says `finish_time_s` in `cleared_fields`, the clear vocabulary. Rewritten deliberately:
+  `test_clearing_a_legacy_zero_finish_time_reverts_status` is now
+  `test_clearing_a_legacy_zero_finish_time_keeps_completed_when_no_result_completed_it`, and
+  `test_clearing_every_field_off_the_same_legacy_zero_row_does_revert` is now
+  `test_clearing_every_field_off_the_same_legacy_zero_row_keeps_completed` — a raw-inserted,
+  past-dated `completed` row has no recorded result completion, so the retraction still happens and
+  `completed` stays; `test_full_race_retraction_reverts_status_to_upcoming` now creates its event
+  with `status="upcoming"` so the first result genuinely auto-completes it. Supersedes the "legacy
+  zero finish time" revert entries below.
+- **A stored finish time the read surface cannot render no longer takes the listing down, or
+  reports a committed write as a refusal.** `_event_out` did a bare `int(finish_time_s)`: a legacy
+  `-60` printed `"-1:59:00"` and a restored text `"1:02:03"` raised, refusing `list_events`,
+  `get_week` for that week, `update_event` and `record_race_result` — the last two *after* their
+  UPDATE had committed, so `record_race_result(id, debrief=...)` returned `ok: false` while the
+  database held the debrief. The same projection let a restored `1e400` (`inf`) raise
+  OverflowError out of every listing of the row, and rendered `0.5` as a zero-length finish. The
+  duration is now rendered only from a finite number of at least one whole second (the raw value
+  is still reported), and both event write tools build their response before the transaction
+  commits. `link_activity` and `update_planned_workout` had the same shape one table over: a
+  restored corrupt `spec_json`/`warnings_json` made `_planned_summary` raise after the UPDATE, so a
+  link committed as `completed` — or an unlink's revert committed without its
+  `status_reverted_note` — while the caller was told the call failed. Both now project inside the
+  transaction, so a projection failure rolls the write back.
+- **A push written after a link is no longer reverted to `planned` by an unlink.** `link_activity`
+  recorded `pre_link_status = 'planned'` and a later `pushed_to` write never updated it, so
+  `update_planned_workout(pid, pushed_to="garmin", clear=["linked_activity_id"])` (or the same in two
+  calls) left `planned` beside `pushed_to = 'garmin'` under a note saying the revert was the same
+  way `link_activity` set it — telling the athlete a session on the head unit was unsent and
+  inviting a duplicate push. A `pushed_to` written while a `planned` record stands now upgrades it
+  to `pushed`; a `pushed_to` that predates the link, or an explicit `status`, changes nothing. The
+  kept-note wording now says what is true (no recorded pre-link status), the three sites that nulled
+  the record are one, and the schema-v7 docstring, the `update_planned_workout` docstring and the
+  tool description describe NULL exactly: a `status` given in the same call is simply applied, with
+  no note.
+- **A zero-calorie re-sync no longer erases a measured figure, and a bogus measurement can be
+  cleared.** `calories` joins the placeholder fold (`training.PLACEHOLDER_ZERO_FIELDS`, one list
+  shared by `garmin_import`'s write-time fold and `coach._ACTIVITY_GUARDED_FIELDS`, with
+  `_LAP_GUARDED_FIELDS` derived from it): its only computing reader
+  (`nutrition._day_type_and_training_from_rows`) already read a stored `0` as "no figure", so
+  excluding it only let a `calories: 0` re-sync turn a measured 820 kcal into
+  `measured_exercise_kcal: null`, while `training.activities[].calories` printed `0.0` beside the
+  "carries no calorie figure" note — that field is now read through `_positive` as well. Because
+  the null-preserving merge and the fold together mean a spurious stored measurement can only be
+  replaced by a later positive payload, `annotate_activity`'s `clear` now also erases
+  `normalized_power`, `avg_power`, `max_power`, `avg_hr` and `max_hr`; it holds until the platform
+  next sends a positive value for that channel. `calories` is not clearable. Rewritten
+  deliberately: `test_a_zero_calories_re_sync_is_the_one_field_that_still_changes` is now
+  `test_a_zero_calories_re_sync_keeps_the_measured_figure`, and
+  `test_a_zero_distance_elevation_and_calories_stay_raw` (test_garmin_import.py) is now
+  `test_a_zero_distance_and_elevation_stay_raw_but_zero_calories_fold`.
+- **`flags_json` is no longer parsed, merged or diffed.** Flags are derived from the row on every
+  read (`row_flags`); the column is retained for append-only migrations but nothing writes or reads
+  it. A malformed `flags_json` cell (a hand-edited restore) used to make `list_activities` and
+  `get_week` refuse wholesale over a value nobody read, and a legacy row with a NULL or stale cell
+  re-synced with an identical payload reported `updated: 1, changed_fields ["flags_json"]`, a
+  phantom change named by a storage column. `changed_fields` is now built through
+  `caller_fields`; `local_date` stays in it deliberately — it is a read-surface field and a re-sync
+  that moves a ride's day is a change the caller must be told about. Rewritten deliberately:
+  `test_flags_are_derived_on_read_and_still_stored_for_export` is now
+  `test_flags_are_derived_on_read_and_no_longer_written_at_import`.
+- **A row id outside SQLite's range is refused by name.** `compute_load(activity_ids=[2**63])`,
+  `update_planned_workout(linked_activity_id=2**63)` and `link_activity(activity_id=2**63)` reached
+  the driver's own "Python int too large to convert to SQLite INTEGER"; a `_row_id` coercer now
+  refuses anything outside `1 .. 2**63 - 1` naming the parameter and the value as given. The
+  read-back after an activity INSERT/UPDATE in `import_activities` names its columns rather than
+  `SELECT *`, keeping `raw_json` out of the loop. The same coercion (`training.row_id`, wrapped as
+  `coach._row_id` and `nutrition._row_id`) now guards the other ids bound into SQL:
+  `update_event`/`record_race_result` `event_id`, `link_activity`/`update_planned_workout`/
+  `compliance_report` `planned_workout_id`, and `edit_log_entry`/`delete_log_entry` `entry_id` — so `2**63` no longer
+  reaches the driver's OverflowError, and a list such as `event_id=[1]` is a refusal naming the
+  field rather than "the coaching database could not be used".
 - **A re-sync carrying Garmin's placeholder zeros no longer overwrites a stored measurement.**
   `normalize_activity`/`normalize_lap` now fold a non-positive `duration_s`, `moving_duration_s`,
   `avg_hr`, `max_hr`, `avg_power`, `max_power` or `normalized_power` to `None`
@@ -68,8 +231,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   reader already treated a stored `0` there as "no measurement" via `_positive`; the merge did not,
   so a thin re-sync — Garmin's own summaries and manual entries write `0` for a channel they did
   not record — silently blanked a richer value an earlier, more detailed payload had stored.
-  `distance_m`, `elevation_gain_m` and `calories` (and, on a lap, `avg_cadence`) are deliberately
-  excluded: a trainer ride can genuinely log `0` there.
+  Only `distance_m`, `elevation_gain_m` and, on a lap, `avg_cadence` stay raw: nothing computes from
+  them and a trainer ride's `0` there is real. (`calories` joined the fold afterwards — see the
+  "zero-calorie re-sync" entry above.)
 - **`_positive` no longer crashes every listing on a non-numeric stored value.** The measured
   columns carry no `STRICT`/`CHECK` constraint, so a hand-edited export restored through
   `import_data` can leave text (or a stray bool) sitting in one; `value > 0` on a string raised a
@@ -112,10 +276,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   row imported before this guard existed, or restored by `import_data` from an export taken before
   it, can carry a placeholder in a guarded field beside a flag list computed when there was nothing
   to flag, and the flags now agree with the nulled fields on every read no matter when the row was
-  written. `flags_json` is still written at import time and unaffected by this — `export_data` and
-  the merge diff in `import_activities` still read that stored snapshot, so a legacy row's first
-  re-sync still reports `changed_fields: ["flags_json"]`, a true change to the stored row now that
-  its flags can be computed correctly. The same defect existed one level down, at the two surfaces
+  written. The `flags_json` column is legacy and unread: no code path writes it any more (see the
+  `flags_json` entry below). The same defect existed one level down, at the two surfaces
   that echo a stored *lap* rather than an activity: a `_lap_out` wrapper routes a lap's
   `duration_s`/`moving_duration_s`/`avg_power`/`max_power`/`normalized_power`/`avg_hr`/`max_hr`
   (`_LAP_GUARDED_FIELDS`) through `_positive` at both `import_activity_laps` and
@@ -147,9 +309,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   it — the revert does not fire at all: `completed` is kept and the response says so in the new
   `status_kept_note`, rather than falling back to the old `pushed_to` inference, which could not
   tell either of those cases apart from a normal auto-completed link and reverted a status the
-  athlete had set on purpose. `pre_link_status` is still cleared whenever `linked_activity_id` is
-  cleared, whether or not the revert fires, and is still left out of `updated_fields`: no read
-  surface exposes the column, so naming it there told a caller nothing they could act on.
+  athlete had set on purpose. A `pushed_to` written after the link upgrades a recorded `planned` to
+  `pushed`, so a session sent after being linked reverts to `pushed` rather than to `planned`.
+  `pre_link_status` is still cleared whenever `linked_activity_id` is cleared, whether or not the
+  revert fires, and is still left out of `updated_fields`: no read surface exposes the column, so
+  naming it there told a caller nothing they could act on.
 - **A blank text field no longer erases what it touches in the nutrition layer, and every nutrition
   update tool now reports a clear the same way the coach tools do.** `update_ingredient(note="")`
   (and `portion_label`) and `edit_log_entry(note="")` used to write NULL over the stored value with
@@ -197,10 +361,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`max(1, int(limit))`: `None` escaped as a bare `TypeError`, `float("inf")` fell to `_coach`'s
   `OverflowError` backstop with no field named, `1.9`/`True`/`0`/`-1` coerced silently) and is now
   refused the same way, as a `NutritionError`.
-  Of the refusals above, only the upper bound is reachable from MCP; the rest are reachable from an
-  in-process caller. `limit` is typed `int` in the tool schema, so pydantic refuses `None`, a list,
-  `1.9`, `0.5` and `inf` before `list_activities` runs at all, and lax-converts `True` to `1`
-  rather than raising.
+  Both the floor and the upper bound are reachable from MCP: `limit: int` carries no `ge`, so
+  `limit=0` and `limit=-1` arrive at the floor refusal over the wire. What pydantic settles before
+  the tool body runs is `None`, a list, `1.9`, `0.5` and `inf`, which it refuses first, and `True`,
+  which it lax-converts to `1` rather than raising.
 - **The same unfixed whole-number defect survived one function over, twice, in `coach.py`:
   `annotate_activity`'s `rpe`, `update_profile`'s `birth_year`, and `update_planned_workout`'s
   `linked_activity_id` each did a bare `int(value)`.** `rpe=True` stored as `1` (the exact
@@ -227,11 +391,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `coach._real_number`), the float twin of `whole_number`; `log_weight` — whose inline guard was
   the original of the shape — is refactored onto it rather than surviving as a ninth copy.
   Booleans are refused too: `distance_km=True` used to store a silent 1 km, since distance has no
-  range check to catch `float(True)`. The list/bool paths here are reachable from an in-process
-  caller, not from MCP: every one of these arguments is typed `float` in the tool schema, so
-  pydantic refuses a list before the tool body runs, and lax-converts `True` to `1.0` rather than
-  raising — a wire-supplied bool distance is not caught at this boundary. `real_number` also now
-  refuses `nan`/`inf`/`-inf`, including the strings pydantic's lax float type accepts over the
+  range check to catch `float(True)`. For these scalar parameters the list/bool paths are
+  reachable from an in-process caller, not from MCP: each is typed `float` in the tool
+  schema (`int` for `log_hr`'s three heart-rate figures), so pydantic refuses a list before the
+  tool body runs, and lax-converts `True` to `1.0` (or `1`) rather than raising. Through an untyped
+  dict item — `add_ingredients`, `log_food`, `log_meal` and `save_meal` take those, and
+  `nutrition._number` is built on the same coercer — the list and bool refusals are reachable over
+  MCP too: `kcal_100g: [370]` is refused by name on the wire, while a wire-supplied bool
+  `distance_km` (a typed `float`) is still lax-converted before this guard runs. `real_number` also
+  now refuses `nan`/`inf`/`-inf`, including the strings pydantic's lax float type accepts over the
   wire (`'nan'`, `'Infinity'`) — this path **is** reachable from MCP, since SQLite binds a stored
   NaN as `NULL`: `update_event(id, distance_km='nan')` used to silently null a stored distance
   through a field `clear` does not even cover. `add_event`/`update_event` also now refuse a
@@ -315,17 +483,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   given.
 - **No update response names a storage column in `updated_fields`.** `update_planned_workout(id,
   spec=...)` reported `["spec_json", "warnings_json"]` — the two columns a spec is stored in, neither
-  a name the caller passed — and now reports `["spec"]`. Both layers now build `updated_fields`
-  through one shared `training.caller_fields`, which maps each storage column to the parameter it
-  came from (or drops it as bookkeeping), so the leak cannot be fixed one column at a time again.
+  a name the caller passed — and now reports `["spec"]`. Every update tool — `update_profile`,
+  `update_event`, `record_race_result`, `annotate_activity`, `update_planned_workout`,
+  `update_ingredient` and `edit_log_entry` — builds `updated_fields` through the shared
+  `training.caller_fields`, which maps each storage column to the parameter it came from (or drops it
+  as bookkeeping), and a suite-wide test pins each one's `updated_fields` and `cleared_fields` to the
+  tool's own parameters, clearable names and accepted field names.
 - **`cleared_note` no longer calls every cleared field "text".** It said "the only way to empty a
   stored text field; blank text is ignored" — now also emitted for `clear=["aliases"]` (a list),
   `default_for_slot` (an enum) and `linked_activity_id` (an id). It now reads "the only way to empty
   a stored field; a blank value is ignored". nutrition's now-unused `_blank_text_note` forwarder is
   removed.
-- **An event's negative-distance refusal quotes the value as given** (`got '-1'`, not the coerced
-  `got -1.0`), and `compute_load`'s `activity_ids` go through `whole_number` rather than a bare
-  `int()`: `[[7]]` was a bare `TypeError` past `_coach`'s catch tuple and `[7.9]` silently selected
+- **An event's negative-distance refusal quotes the value as given** (`got '-1'` for an
+  in-process string caller, not the coerced `got -1.0`; over MCP `distance_km: float` coerces
+  first, so the wire still sees `got -1.0`), and `compute_load`'s `activity_ids` go through
+  `whole_number` rather than a bare `int()`: `[[7]]` was a bare `TypeError` past `_coach`'s catch tuple and `[7.9]` silently selected
   activity 7 (in-process only — the tool schema types the list `list[int]`).
 - **The test suite can no longer touch the real database.** `tests/test_stdio_contract.py`'s plain
   `client` fixture and `tests/test_server_tools.py` set no database path, so `server_info` opened

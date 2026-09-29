@@ -27,7 +27,7 @@ import re
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, NamedTuple
 
-from .training import _positive
+from .training import PLACEHOLDER_ZERO_FIELDS, _positive
 
 # Garmin reports a bike ride under whichever child type the device chose:
 # "virtual_ride" for a trainer app, "indoor_cycling" for a smart trainer with no
@@ -85,18 +85,19 @@ _INT_FIELDS = {"avg_hr", "max_hr"}
 # silently overwrite a real NP or HR from an earlier, richer payload. Every
 # reader already treats <= 0 as "no measurement" via `training._positive`, so
 # folding at write time makes the stored row agree with how it is read.
-# `distance_m`/`elevation_gain_m`/`calories` (and, on a lap, `avg_cadence`) are
-# deliberately excluded: 0 there can be a real trainer datum, and
-# `coach._ACTIVITY_GUARDED_FIELDS` reads them raw for the same reason.
-_PLACEHOLDER_ZERO_FIELDS = (
-    "duration_s",
-    "moving_duration_s",
-    "avg_hr",
-    "max_hr",
-    "avg_power",
-    "max_power",
-    "normalized_power",
-)
+# Only `distance_m`, `elevation_gain_m` and a lap's `avg_cadence` stay raw:
+# nothing computes from them, and a trainer ride's 0 distance is real.
+# `calories` is folded because its only computing reader
+# (`nutrition._day_type_and_training_from_rows`) already reads it through
+# `_positive`, so a stored 0 and a None mean the same thing and a 0 re-sync
+# could only erase a measurement. The field list lives in
+# `training.PLACEHOLDER_ZERO_FIELDS`, shared with the read-side guards in coach.py.
+
+
+def _fold(field: str, value: Any) -> Any:
+    """`value` with a placeholder zero or negative folded to None on a guarded field."""
+    return _positive(value) if field in PLACEHOLDER_ZERO_FIELDS else value
+
 
 # SQLite's INTEGER column is signed 64-bit. A finite float that survives
 # `_number`'s inf/NaN guard can still `round()` to a Python int outside this
@@ -756,13 +757,9 @@ def normalize_activity(item: dict) -> tuple[dict | None, str | None]:
                     f"activity {activity_id}: {field} is outside the range this database "
                     f"stores ({values[field]!r})"
                 )
-            row[field] = None if field in _PLACEHOLDER_ZERO_FIELDS and value <= 0 else value
+            row[field] = _fold(field, value)
         else:
-            row[field] = (
-                None
-                if field in _PLACEHOLDER_ZERO_FIELDS and number is not None and number <= 0
-                else number
-            )
+            row[field] = _fold(field, number)
 
     # Both `start_time_local` and `start_time_utc` were already judged
     # individually above, so whichever one `local_date_of` reads from here is
@@ -843,15 +840,7 @@ def normalize_lap(item: dict, index: int) -> dict:
             value = raw if isinstance(raw, int) and not isinstance(raw, bool) else round(number)
             if not (_SQLITE_INT_MIN <= value <= _SQLITE_INT_MAX):
                 value = None
-            row[field] = (
-                None
-                if field in _PLACEHOLDER_ZERO_FIELDS and value is not None and value <= 0
-                else value
-            )
+            row[field] = _fold(field, value)
         else:
-            row[field] = (
-                None
-                if field in _PLACEHOLDER_ZERO_FIELDS and number is not None and number <= 0
-                else number
-            )
+            row[field] = _fold(field, number)
     return row

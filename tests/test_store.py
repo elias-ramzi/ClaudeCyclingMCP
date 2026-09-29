@@ -381,19 +381,26 @@ def test_migration_5_statements_are_byte_identical():
     ]
 
 
-def test_migration_7_is_registered_and_current_version_follows():
-    assert store.MIGRATIONS[-1][0] == 7
-    assert store.CURRENT_SCHEMA_VERSION == 7
+def test_migration_8_is_registered_and_current_version_follows():
+    assert store.MIGRATIONS[-1][0] == 8
+    assert store.CURRENT_SCHEMA_VERSION == 8
 
 
-def test_migrations_stay_append_only_through_version_7():
+def test_migrations_stay_append_only_through_version_8():
     """Migrations are append-only: removing or renumbering one that has
     already run anywhere corrupts every database that already applied it.
     Pins the full registered sequence, not just the tail, so dropping an
     earlier entry (which can leave the tail and the version constant looking
     consistent) still fails."""
-    assert store.CURRENT_SCHEMA_VERSION == 7
-    assert [version for version, _ in store.MIGRATIONS] == [1, 2, 3, 4, 5, 6, 7]
+    assert store.CURRENT_SCHEMA_VERSION == 8
+    assert [version for version, _ in store.MIGRATIONS] == [1, 2, 3, 4, 5, 6, 7, 8]
+
+
+def test_migration_8_adds_only_the_pre_result_status_column_and_7_is_untouched():
+    assert store.MIGRATIONS[7][1]() == ["ALTER TABLE events ADD COLUMN pre_result_status TEXT"]
+    assert store.MIGRATIONS[6][1]() == [
+        "ALTER TABLE planned_workouts ADD COLUMN pre_link_status TEXT"
+    ]
 
 
 def test_migration_6_is_a_no_op_on_a_database_already_correct(db):

@@ -29,10 +29,10 @@ and what it holds.
 | `log_weight` · `log_hr` | Append a dated weight, or threshold / max / resting heart rate. |
 | `get_zones` | Power and HR zones from the figures in effect on a date — not necessarily today's. |
 | `add_event` · `update_event` · `list_events` | Objectives past and future; `list_events` returns the next A-event and the weeks to it. `update_event` clears `note` (not the name — an event needs one). |
-| `record_race_result` | Link the race-day ride, store the finish time and the debrief. Refuses a date mismatch unless forced. `clear` retracts a result: `debrief`, `finish_time_s`, `linked_activity_id`. |
+| `record_race_result` | Link the race-day ride, store the finish time and the debrief. Refuses a date mismatch unless forced. `clear` retracts a result: `debrief`, `finish_time_s`, `linked_activity_id`. A full retraction reverts `completed` to `upcoming` only when a result completed the event; one completed by a past date or by hand keeps `completed` and says so in `status_kept_note`. |
 | `import_activities` | Raw Garmin MCP output in, idempotent on `activityId`. |
 | `import_activity_laps` | One ride's splits, in execution order. `get_activity_splits`, not the summaries. |
-| `annotate_activity` | RPE, feel, free text — the half of a session no device records. `clear` erases `feel`, `note`. |
+| `annotate_activity` | RPE, feel, free text — the half of a session no device records. `clear` erases `feel`, `note`, `rpe`, and a spurious measured channel (`normalized_power`, `avg_power`, `max_power`, `avg_hr`, `max_hr`) until Garmin next sends a positive value for it. |
 | `list_activities` | Date range and sport family, with computed load. |
 | `link_activity` | Attach a ride to a planned session. `auto` proposes but links only when unambiguous. |
 | `save_planned_workouts` | Store sessions as specs. Validates each; refuses an invalid one. |

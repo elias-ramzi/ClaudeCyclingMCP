@@ -52,8 +52,8 @@ The server is still **no network, no credentials**. Filesystem access is limited
 and to explicit `out_path` writes.
 
 Back it up with `export_data`, which returns every row plus a digest of the content; restore with
-`import_data`, which refuses a non-empty database unless forced and refuses a payload whose digest
-does not match.
+`import_data`, which refuses a non-empty database unless forced, a payload whose digest does not
+match, and a corrupt numeric cell (named by table, row and column, before anything is deleted).
 
 ## Ingestion is model-mediated
 
@@ -375,7 +375,7 @@ reports them in `cleared_fields`:
 |---|---|
 | `update_profile` | `display_name`, `availability`, `equipment`, `constraints` |
 | `update_event` | `note` |
-| `annotate_activity` | `feel`, `note` |
+| `annotate_activity` | `feel`, `note`, `rpe`, `normalized_power`, `avg_power`, `max_power`, `avg_hr`, `max_hr` |
 | `update_planned_workout` | `note`, `linked_activity_id` |
 | `record_race_result` | `debrief`, `finish_time_s`, `linked_activity_id` |
 
@@ -423,8 +423,12 @@ next migration.
 |---|---|
 | 1 | `athlete`, `ftp_history`, `weight_history`, `hr_history`, `activities`, `activity_laps` |
 | 2 | `events`, `planned_workouts`, and the subjective columns (`rpe`, `feel`, `note`) on `activities` |
-| 3 | `flags_json` on `activities` — the import's data-quality notes, kept rather than reported once |
+| 3 | `flags_json` on `activities` — retained for append-only migrations but no longer written; flags are derived from the row on every read |
 | 4 | `gender` on `athlete`, and the [nutrition layer](nutrition.md)'s tables: `nutrition_goals`, `ingredients`, `meals`, `meal_items`, `food_log`, `daily_targets` |
+| 5 | `food_log`'s macro columns made nullable |
+| 6 | `food_log`'s `sqlite_sequence` high-water mark, so a deleted tail id is never handed out again |
+| 7 | `pre_link_status` on `planned_workouts` — the status `link_activity` auto-completed a session from, so unlinking can revert to it |
+| 8 | `pre_result_status` on `events` — the status `record_race_result` auto-completed an event from, so a full retraction reverts only a completion a result produced |
 
 Every table carries an `athlete_id`, defaulting to `1`. One athlete is the whole use case today; the
 column exists so adding a second is a schema no-op rather than a rewrite.

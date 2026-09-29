@@ -11,9 +11,11 @@ the code under test.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 from datetime import date, timedelta
+from typing import ClassVar
 
 import pytest
 
@@ -374,6 +376,25 @@ def test_an_estimates_quantity_cannot_be_recomputed_because_nothing_backs_it(bas
     )
     with pytest.raises(nutrition.NutritionError, match="free-form estimate"):
         nutrition.edit_log_entry(logged["entries"][0]["id"], grams=300)
+
+
+@pytest.mark.parametrize("call", [nutrition.edit_log_entry, nutrition.delete_log_entry])
+def test_a_log_entry_id_past_sqlites_range_is_refused_naming_the_field(base, call):
+    """SQLite's INTEGER is signed 64-bit; past it the driver raised its own
+    OverflowError, which names no field."""
+    with pytest.raises(nutrition.NutritionError, match="entry_id") as raised:
+        call(2**63)
+    assert str(2**63) in str(raised.value)
+    with pytest.raises(nutrition.NutritionError, match="entry_id"):
+        call(0)
+    with pytest.raises(nutrition.NutritionError, match="entry_id"):
+        call([1])
+
+
+@pytest.mark.parametrize("call", [nutrition.edit_log_entry, nutrition.delete_log_entry])
+def test_the_largest_log_entry_id_reaches_the_lookup(base, call):
+    with pytest.raises(nutrition.NutritionError, match=f"no log entry with id {2**63 - 1}"):
+        call(2**63 - 1)
 
 
 # --- round-8 finding 3, gate-4 survivor: edit_log_entry's own note blanking.
@@ -1020,15 +1041,20 @@ def test_confirm_targets_rejects_a_malformed_date_per_item_and_files_the_rest(at
     assert result["targets"][0]["target_date"] == "2026-08-24"
 
 
-def test_confirm_targets_rejects_the_last_representable_date_per_item(athlete):
-    """`_RangeHistory` needs the day after the range's last date (for the
-    event lookahead), so date.max can be parsed but not ranged over — that
-    has to reject the one item, not blow up building history for the rest."""
-    result = nutrition.confirm_targets(days=[{"date": "9999-12-31"}, {"date": "2026-08-24"}])
-    assert result["stored"] == 1
-    assert result["rejections"][0]["index"] == 0
-    assert "9999-12-31" in result["rejections"][0]["reason"]
-    assert result["targets"][0]["target_date"] == "2026-08-24"
+def test_confirm_targets_stores_the_last_representable_date(athlete):
+    """Nothing sits after date.max, so the event lookahead stops there instead
+    of refusing the date. The figures are explicit because a birth year of
+    1995 makes the age at that date absurd, which is the target's own refusal
+    and not this one's."""
+    result = nutrition.confirm_targets(
+        days=[
+            {"date": "9999-12-31", "kcal": 2000, "protein_g": 140, "fiber_g": 30},
+            {"date": "2026-08-24"},
+        ]
+    )
+    assert result["stored"] == 2
+    assert result["rejected"] == 0
+    assert {row["target_date"] for row in result["targets"]} == {"2026-08-24", "9999-12-31"}
 
 
 # --- (2) a goal resolves for the date it is asked about, not the latest one ---
@@ -1219,6 +1245,41 @@ def test_calories_of_exactly_one_still_counts_as_a_measurement(athlete):
     coach.import_activities([_cycling_activity(9202, "2026-08-13", 100.0, 1.0)])
     training = nutrition.day_summary("2026-08-13")["training"]
     assert training["measured_exercise_kcal"] == pytest.approx(1.0)
+
+
+def test_a_zero_calorie_re_sync_does_not_move_the_days_target(athlete):
+    """A re-sync carrying `calories: 0` is a placeholder, not a measurement: it
+    must not erase the 820 kcal the day's target was built on."""
+    ride = {
+        "activityId": 9401,
+        "activityType": {"typeKey": "road_biking"},
+        "startTimeLocal": "2026-08-24 08:00:00",
+        "startTimeGMT": "2026-08-24 06:00:00",
+        "duration": 3600,
+        "calories": 820,
+    }
+    coach.import_activities([ride])
+    first = nutrition.suggest_targets(date_str="2026-08-24")["days"][0]
+    assert first["training"]["measured_exercise_kcal"] == 820
+
+    coach.import_activities([{**ride, "calories": 0}])
+    second = nutrition.suggest_targets(date_str="2026-08-24")["days"][0]
+    assert second["suggested"]["kcal"] == first["suggested"]["kcal"]
+    assert second["training"]["activities"][0]["calories"] == 820
+
+
+def test_a_legacy_zero_calories_row_prints_none_not_zero_in_training_detail(athlete):
+    """A row stored before the fold can carry a raw 0; it reads as no figure
+    both in the total and in the per-activity detail."""
+    coach.import_activities([_cycling_activity(9402, "2026-08-24", 3600.0, 820.0)])
+    conn = sqlite3.connect(store.db_path())
+    conn.execute("UPDATE activities SET calories = 0")
+    conn.commit()
+    conn.close()
+
+    training = nutrition.suggest_targets(date_str="2026-08-24")["days"][0]["training"]
+    assert training["activities"][0]["calories"] is None
+    assert training["measured_exercise_kcal"] is None
 
 
 def test_a_negative_duration_activity_does_not_subtract_from_activity_seconds(athlete):
@@ -1934,7 +1995,8 @@ def test_update_ingredient_new_name_of_x_still_renames(base):
     result = nutrition.update_ingredient(name="skyr", new_name="x")
     # `name_key` is the folded lookup column a rename rewrites alongside
     # `name`; it is storage, not a field the caller passed or can read back.
-    assert result["updated_fields"] == ["name"]
+    # The caller's own vocabulary is `new_name` — `name` says which ingredient.
+    assert result["updated_fields"] == ["new_name"]
     stored = nutrition.search_ingredients("x")["matches"][0]
     assert stored["name"] == "x"
 
@@ -2558,3 +2620,244 @@ def test_search_ingredients_limit_accepted_shapes_still_work(athlete):
     nutrition.add_ingredients([SKYR])
     assert len(nutrition.search_ingredients("skyr", limit=1)["matches"]) == 1
     assert len(nutrition.search_ingredients("skyr", limit=10.0)["matches"]) == 1
+
+
+# --- round-11 finding 6: `str.isdigit` is Unicode-wide and `int()` reads
+# Arabic-Indic digits, so a row id and a name disagreed on exactly these ---
+
+
+# 4301 digits is one past int()'s string-conversion limit; 20 is one past any SQLite rowid.
+@pytest.mark.parametrize(
+    "text",
+    [
+        "²",
+        "³",
+        "①",
+        pytest.param("9" * 4301, id="4301-digits"),
+        pytest.param("9" * 20, id="20-digits"),
+    ],
+)
+def test_a_superscript_digit_rejects_that_entry_and_keeps_the_rest(base, text):
+    result = nutrition.log_food(
+        [{"ingredient": text, "grams": 100}, {"ingredient": "skyr", "grams": 100}],
+        log_date="2026-08-24",
+    )
+    assert result["logged"] == 1
+    assert len(result["rejections"]) == 1
+    reason = result["rejections"][0]["reason"]
+    assert "no ingredient named" in reason
+    assert "invalid literal" not in reason
+
+
+def test_an_arabic_indic_digit_does_not_resolve_an_id(base):
+    result = nutrition.log_food([{"ingredient": "٣", "grams": 100}], log_date="2026-08-24")
+    assert result["logged"] == 0
+    assert "no ingredient named" in result["rejections"][0]["reason"]
+    assert nutrition.day_summary("2026-08-24")["entry_count"] == 0
+
+
+@pytest.mark.parametrize("reference", ["3", " 3 ", 3])
+def test_an_ascii_row_id_still_resolves_in_every_spelling(base, reference):
+    result = nutrition.log_food([{"ingredient": reference, "grams": 100}], log_date="2026-08-24")
+    assert result["logged"] == 1
+    assert result["entries"][0]["label"] == "Collagene"
+
+
+def test_a_bool_ingredient_reference_is_still_refused(base):
+    result = nutrition.log_food([{"ingredient": True, "grams": 100}], log_date="2026-08-24")
+    assert result["logged"] == 0
+
+
+@pytest.mark.parametrize("reference", ["²", "١"])
+def test_a_non_ascii_digit_never_resolves_a_meal(base, reference):
+    nutrition.save_meal("Petit-dej", [{"ingredient": "skyr", "grams": 200}])
+    nutrition.save_meal("Diner", [{"ingredient": "Cruesli", "grams": 50}])
+    with pytest.raises(nutrition.NutritionError, match="no meal named"):
+        nutrition.log_meal(reference, log_date="2026-08-24")
+
+
+@pytest.mark.parametrize("reference", ["1", " 1 ", 1])
+def test_an_ascii_meal_id_still_resolves_in_every_spelling(base, reference):
+    nutrition.save_meal("Petit-dej", [{"ingredient": "skyr", "grams": 200}])
+    assert nutrition.log_meal(reference, log_date="2026-08-24")["logged"] == 1
+
+
+# --- round-11 finding 10: the both-given pair is a contradiction before
+# either value is coerced ---
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"grams": 50, "portions": 200},
+        {"grams": -1, "portions": 1},
+        {"grams": "abc", "portions": 1},
+        {"grams": True, "portions": 0},
+        {"grams": 0, "portions": True},
+    ],
+)
+def test_log_meal_override_with_both_given_is_the_contradiction_first(base, override):
+    nutrition.save_meal(
+        "Petit-dej", [{"ingredient": "skyr", "grams": 200}, {"ingredient": "Cruesli", "grams": 50}]
+    )
+    with pytest.raises(nutrition.NutritionError, match="not both"):
+        nutrition.log_meal(
+            "Petit-dej",
+            log_date="2026-08-24",
+            overrides=[{"ingredient": "Cruesli", **override}],
+        )
+
+
+# --- round-11 finding 8: `updated_fields` names the parameter the caller passed ---
+
+
+def test_edit_log_entry_reports_the_quantity_parameter_that_was_passed(base):
+    logged = nutrition.log_food([{"ingredient": "skyr", "grams": 200}], log_date="2026-08-24")
+    entry_id = logged["entries"][0]["id"]
+
+    by_portions = nutrition.edit_log_entry(entry_id, portions=2)
+    assert by_portions["updated_fields"] == ["portions"]
+    assert by_portions["entry"]["grams"] == pytest.approx(400.0)
+
+    assert nutrition.edit_log_entry(entry_id, grams=150)["updated_fields"] == ["grams"]
+    both = nutrition.edit_log_entry(entry_id, grams=150, note="x")
+    assert both["updated_fields"] == ["grams", "note"]
+
+
+def test_edit_log_entry_without_a_quantity_never_names_the_derived_macros(base):
+    logged = nutrition.log_food([{"ingredient": "skyr", "grams": 200}], log_date="2026-08-24")
+    entry_id = logged["entries"][0]["id"]
+    assert nutrition.edit_log_entry(entry_id, slot="snack")["updated_fields"] == ["slot"]
+
+
+# --- round-11, below the cap: date.max has no next day ---
+
+
+def test_suggest_targets_at_the_last_representable_date_returns_a_rest_day(athlete):
+    day = nutrition.suggest_targets(date_str="9999-12-31")["days"][0]
+    assert day["day_type"] == "rest"
+    assert day["training"]["race_tomorrow"] is None or not day["training"]["race_tomorrow"]
+
+
+def test_suggest_targets_range_ending_at_the_last_representable_date(athlete):
+    result = nutrition.suggest_targets(start="9999-12-30", end="9999-12-31")
+    assert [day["date"] for day in result["days"]] == ["9999-12-30", "9999-12-31"]
+
+
+def test_week_and_day_summary_at_the_last_representable_date_do_not_raise(athlete):
+    assert nutrition.day_summary("9999-12-31")["date"] == "9999-12-31"
+    assert nutrition.week_summary("9999-12-30", "9999-12-31")["days"]
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [("0001-01-01", "0001-01-08"), ("0001-01-06", "0001-01-13"), ("0001-01-07", "0001-01-14")],
+)
+def test_week_summary_near_the_first_representable_date_does_not_raise(athlete, start, end):
+    assert nutrition.week_summary(start, end)["days"]
+
+
+def test_the_day_before_the_last_representable_date_still_sees_a_race_on_it(athlete):
+    coach.add_event(name="End of time", event_date="9999-12-31", priority="A")
+    eve = nutrition.suggest_targets(date_str="9999-12-30")["days"][0]
+    assert eve["day_type"] == "race_eve"
+    assert nutrition.suggest_targets(date_str="9999-12-31")["days"][0]["day_type"] == "race"
+
+
+# --- round-11, below the cap: confirm_targets reads history in windows and
+# never loads the log it does not use ---
+
+
+class _RecordingHistory(nutrition._RangeHistory):
+    """Records each build's arguments and the SQL it ran."""
+
+    builds: ClassVar[list[tuple[tuple, dict]]] = []
+    statements: ClassVar[list[str]] = []
+
+    def __init__(self, conn, *args, **kwargs):
+        type(self).builds.append((args, kwargs))
+        conn.set_trace_callback(type(self).statements.append)
+        try:
+            super().__init__(conn, *args, **kwargs)
+        finally:
+            conn.set_trace_callback(None)
+
+
+@pytest.fixture
+def recording_history(monkeypatch):
+    monkeypatch.setattr(_RecordingHistory, "builds", [])
+    monkeypatch.setattr(_RecordingHistory, "statements", [])
+    monkeypatch.setattr(nutrition, "_RangeHistory", _RecordingHistory)
+    return _RecordingHistory
+
+
+def test_confirm_targets_reads_history_in_windows_and_skips_the_log(athlete, recording_history):
+    coach.log_weight(value_kg=72.0, effective_date="2024-12-01")
+    result = nutrition.confirm_targets(days=[{"date": "2025-01-05"}, {"date": "2026-01-05"}])
+    assert result["stored"] == 2
+    assert len(recording_history.builds) == 2
+    for (_, first, last), kwargs in recording_history.builds:
+        assert (
+            date.fromisoformat(last) - date.fromisoformat(first)
+        ).days < nutrition.MAX_RANGE_DAYS
+        assert kwargs == {"with_log": False}
+    touched = " ".join(recording_history.statements).lower()
+    assert "food_log" not in touched
+    assert "daily_targets" not in touched
+
+
+@pytest.mark.parametrize(
+    ("gap_days", "windows"), [(nutrition.MAX_RANGE_DAYS - 1, 1), (nutrition.MAX_RANGE_DAYS, 2)]
+)
+def test_confirm_targets_window_boundary(athlete, recording_history, gap_days, windows):
+    first = date(2026, 8, 5)
+    result = nutrition.confirm_targets(
+        days=[{"date": first.isoformat()}, {"date": (first + timedelta(days=gap_days)).isoformat()}]
+    )
+    assert result["stored"] == 2
+    assert len(recording_history.builds) == windows
+
+
+def test_a_history_built_without_the_log_refuses_to_serve_it(athlete):
+    with store.open_db() as conn:
+        history = nutrition._RangeHistory(
+            conn, nutrition.DEFAULT_ATHLETE_ID, "2026-08-24", "2026-08-24", with_log=False
+        )
+        with pytest.raises(RuntimeError):
+            history.food_log("2026-08-24")
+        with pytest.raises(RuntimeError):
+            history.targets("2026-08-24")
+
+
+@pytest.mark.parametrize("day", ["2026-08-25", "2026-08-27"])
+def test_suggest_targets_single_date_equals_the_one_day_range(athlete, day):
+    """A planned ride on the 25th makes it a training day; a race on the 28th
+    makes the 27th its eve."""
+    coach.save_planned_workouts([{"spec": LONG_RIDE, "scheduled_date": "2026-08-25"}])
+    coach.add_event(name="Parity race", event_date="2026-08-28", priority="A")
+    single = nutrition.suggest_targets(date_str=day)["days"][0]
+    ranged = nutrition.suggest_targets(start=day, end=day)["days"][0]
+    assert single == ranged
+    assert single["day_type"] in {"training", "big_session", "race_eve"}
+
+
+# --- round-11, below the cap: list_meals loads the ingredient table once ---
+
+
+def test_list_meals_reads_the_ingredient_table_once(base, monkeypatch):
+    nutrition.save_meal("Petit-dej", [{"ingredient": "skyr", "grams": 200}])
+    nutrition.save_meal("Diner", [{"ingredient": "Cruesli", "grams": 50}])
+    statements: list[str] = []
+    real_open_db = nutrition.open_db
+
+    @contextlib.contextmanager
+    def tracing_open_db():
+        with real_open_db() as conn:
+            conn.set_trace_callback(statements.append)
+            yield conn
+
+    monkeypatch.setattr(nutrition, "open_db", tracing_open_db)
+    result = nutrition.list_meals()
+    assert result["count"] == 2
+    reads = [s for s in statements if "FROM ingredients" in s]
+    assert len(reads) == 1

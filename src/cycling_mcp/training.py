@@ -308,6 +308,22 @@ def _text(value: Any) -> str | None:
     return text or None
 
 
+#: The measured columns where a stored 0 or negative means "not measured" — the
+#: placeholder a payload writes for a channel it did not record. One list for
+#: the write-time fold (`garmin_import`) and the read-side guards (`coach`), so
+#: the two cannot disagree about which fields are placeholders.
+PLACEHOLDER_ZERO_FIELDS = (
+    "duration_s",
+    "moving_duration_s",
+    "avg_hr",
+    "max_hr",
+    "avg_power",
+    "max_power",
+    "normalized_power",
+    "calories",
+)
+
+
 def _positive(value: Any) -> float | None:
     """A duration (or other measured quantity) that is really one, or None.
 
@@ -410,8 +426,8 @@ def caller_fields(columns: Any, storage: dict[str, str | None]) -> list[str]:
     cannot pass back to `clear`, and cannot find on any read surface. `storage`
     maps each such column to the parameter it came from, or to `None` when it
     is bookkeeping that rides along with a field already reported (`name_key`
-    beside `name`). Shared so coach and nutrition cannot drift on it again: the
-    leak was fixed one column at a time twice before this existed.
+    beside `name`). Shared so coach and nutrition cannot drift on it: a leak
+    fixed one column at a time in one layer stays open in the other.
     """
     names = {storage.get(column, column) for column in columns}
     return sorted(name for name in names if name is not None)
@@ -462,6 +478,22 @@ def whole_number(value: Any, what: str) -> int:
     return number
 
 
+def row_id(value: Any, what: str) -> int:
+    """A whole number that can be a row id: 1 .. 2**63 - 1.
+
+    SQLite's INTEGER is signed 64-bit, so a larger id reaches the driver's own
+    `OverflowError: Python int too large to convert to SQLite INTEGER`, which
+    names no field — and a non-number bound into SQL is reported by the tool
+    layer as the database being unusable. Refused here instead, naming `what`
+    and the value as given. A plain `ValueError`, like `whole_number`; each
+    module re-raises it as its own refusal type.
+    """
+    number = whole_number(value, what)
+    if not 1 <= number <= 2**63 - 1:
+        raise ValueError(f"{what} must be a positive row id, got {value!r}")
+    return number
+
+
 def real_number(value: Any, what: str) -> float:
     """The float twin of `whole_number`, shared for the same reason.
 
@@ -472,18 +504,23 @@ def real_number(value: Any, what: str) -> float:
       `TypeError`/`ValueError`/`OverflowError` would escape past whichever
       in-process caller is not ready to catch it (a dict item built from an
       untyped payload, or a direct call from another pure function's tests).
-      Over MCP, pydantic types every numeric tool argument as `float` and
-      refuses a list before the tool body runs, so this path is reachable
-      only in-process, not from the wire.
+      A typed scalar parameter (`distance_km: float`) never shows a list to
+      this function over MCP — pydantic refuses it first — so there the path
+      is in-process only. It is wire-reachable through any untyped dict item:
+      `add_ingredients`, `log_food`, `log_meal` and `save_meal` take those,
+      and `nutrition._number` is built on this function, so `kcal_100g: [370]`
+      arrives here from the wire and is refused by name.
     - a `bool`: `float(True)` is a quiet `1.0`, and not every caller has a
       range check tight enough to notice (an event's distance has none at
       all). Pydantic's lax `float` type does the same silent conversion over
       MCP, so a wire-supplied `distance_km=True` still reaches the database
-      as `1.0` — this guard closes the in-process path only.
+      as `1.0` — for a typed scalar parameter this guard closes the
+      in-process path only. An untyped dict item is not converted first, so
+      there a wire-supplied `fiber_100g: false` is refused here too.
     - a non-finite value — `nan`, `inf`, `-inf` — whether given as those
       floats or as the strings pydantic's lax float type accepts over the
-      wire (`'nan'`, `'Infinity'`). This is the one check that closes a real
-      wire path: SQLite binds a stored `NaN` as `NULL`, so an unguarded NaN
+      wire (`'nan'`, `'Infinity'`). This check is wire-reachable everywhere,
+      typed parameter or untyped item: SQLite binds a stored `NaN` as `NULL`, so an unguarded NaN
       silently erased whatever a field held, and an unguarded Infinity
       serialised to invalid JSON on the way back out.
 

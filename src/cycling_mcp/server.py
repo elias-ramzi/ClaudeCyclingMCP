@@ -1278,9 +1278,12 @@ def record_race_result(
     all three — a cleared debrief alone leaves a finish time on the
     again-upcoming event and a ride get_week still reads as that race's.
     Clearing is not a result, so it never completes an upcoming event. A full
-    retraction of all three, on a `completed` event, reverts `status` back to
-    `upcoming` on its own — named in `status_reverted_note` — unless `status`
-    is given explicitly in the same call.
+    retraction of all three reverts `status` back to `upcoming` on its own —
+    named in `status_reverted_note` — but only when a result completed the
+    event and nothing has written its status since, and never when `status` is
+    given explicitly in the same call. An event completed by add_event's
+    past-date default, by a hand status write, or before that was recorded
+    keeps `completed`, and the response says so in `status_kept_note`.
 
     `finish_time` takes "4:32:10" or a number of seconds, and must be
     positive: zero or negative is refused rather than stored as a race that
@@ -1407,7 +1410,11 @@ def annotate_activity(
     Empty text is never an erase instruction: a blank `feel` or `note` leaves
     the stored one alone and is named in the response. Pass the replacement
     text to change it, or `clear=["note"]` to empty one stored against the
-    wrong ride.
+    wrong ride. `clear` also takes `rpe` and the measured channels
+    `normalized_power`, `avg_power`, `max_power`, `avg_hr`, `max_hr`: an import
+    never lowers a stored measurement, so a bogus NP from a bad sensor read can
+    only be corrected by clearing it (load then falls back to average power) —
+    and it stays cleared only until Garmin next sends a positive value for it.
     """
     return _coach(
         coach.annotate_activity,
@@ -1552,17 +1559,21 @@ def update_planned_workout(
     answering about the wrong ride.
 
     Unlinking alone, with no `status` given, reverts `status` from `completed`
-    back to the exact status link_activity auto-completed it FROM — `planned`
-    or `pushed` — so it does not sit `completed` with no ride behind it,
+    back to the status link_activity auto-completed it FROM — `planned` or
+    `pushed` — so it does not sit `completed` with no ride behind it,
     invisible to both deviation lists. This only fires when nothing has set
     `status` by hand since that link: the response names the revert in
-    `status_reverted_note`. Otherwise — status was set by hand at any point
-    since, or the link never auto-completed the session at all (it was
-    already `completed` by hand when linked) — `completed` is kept and the
-    response says so in `status_kept_note`. A re-link that only corrects
-    which ride is attached keeps the first link's record, so unlinking after
-    it still reverts. Pass `status` explicitly (`missed`, `skipped`) in the
-    same call to record what actually happened.
+    `status_reverted_note`. A `pushed_to` written while the session is linked
+    upgrades a recorded `planned` to `pushed`, since a session on a platform
+    was sent. A `status` given in the same call is simply applied, with no
+    note. With no `status` and no recorded pre-link status — a hand status
+    write since the link, a link that never auto-completed the session (it
+    was already `completed` when linked), or a link that predates the
+    record — `completed` is kept and the response says so in
+    `status_kept_note`. A re-link that only corrects which ride is attached
+    keeps the first link's record, so unlinking after it still reverts. Pass
+    `status` explicitly (`missed`, `skipped`) in the same call to record what
+    actually happened.
     """
     return _coach(
         coach.update_planned_workout,
@@ -1668,6 +1679,9 @@ def get_form(start: str, end: str, seed_ctl: float = 0.0, seed_atl: float = 0.0)
     At most five years per call — it steps a day at a time and returns a point
     for each, so a wider window is refused rather than walked.
 
+    `seed_ctl` and `seed_atl` are starting loads, refused outside 0-300 (and
+    when not a finite number) by name.
+
     **Cross-check against the Garmin MCP's `get_training_load_trend`.** Garmin
     computes from everything it holds, this from what was imported, and it uses
     its own load metric rather than TSS. A disagreement is information — usually
@@ -1761,7 +1775,14 @@ def import_data(data: dict, force: bool = False, expected_digest: str | None = N
     which matters more here than anywhere else in this server, because after an
     overwrite there is nothing left to compare against.
 
-    Export from a newer schema than this build knows is refused outright.
+    Export from a newer schema than this build knows is refused outright. So is
+    a payload with a corrupt numeric cell — text where a number belongs, or a
+    figure outside the range the write tools enforce — by table, row and column,
+    before anything is deleted. Validated: the athlete's height and birth year,
+    FTP, weight and heart-rate histories, event finish times, nutrition goals,
+    ingredients, meal items, the food log and daily targets. A null or missing
+    NOT NULL cell is refused the same way. Every refusal comes back as
+    `ok: false`.
     """
     return _coach(coach.import_data, data=data, force=force, expected_digest=expected_digest)
 

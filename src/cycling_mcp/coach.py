@@ -14,6 +14,7 @@ believes against what is on disk without a second round trip.
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from datetime import date, timedelta
 from typing import Any
@@ -28,7 +29,15 @@ from .garmin_import import (
     row_flags,
 )
 from .metrics import compute_metrics, describe
-from .nutrition import GENDERS
+from .nutrition import (
+    GENDERS,
+    GRAMS_LIMITS,
+    KCAL_100G_LIMITS,
+    MACRO_100G_LIMITS,
+    PACKAGE_PRICE_LIMITS,
+    PACKAGE_WEIGHT_G_LIMITS,
+    RATE_KG_PER_WEEK_LIMITS,
+)
 from .spec import (
     FTP_PLAUSIBLE_W,
     FTP_USUAL_W,
@@ -44,6 +53,7 @@ from .training import (
     DEVIATING_DURATION_VERDICTS,
     DEVIATING_VERDICTS,
     LTHR_FROM_MAX_HR,
+    PLACEHOLDER_ZERO_FIELDS,
     TWENTY_MINUTE_FACTOR,
     Load,
     _positive,
@@ -72,6 +82,7 @@ from .training import (
     plural as _plural,
 )
 from .training import real_number as _training_real_number
+from .training import row_id as _training_row_id
 from .training import whole_number as _training_whole_number
 from .verify import payload_digest
 
@@ -92,6 +103,12 @@ AUTO_COMPLETABLE_STATUSES = ("planned", "pushed")
 #: on the work: five years of daily CTL/ATL is already more than any reading
 #: needs, and "all of history" spelled as 0001..9999 is 3.65 million points.
 MAX_FORM_SPAN_DAYS = 1830
+
+#: The ceiling on `get_form`'s `seed_ctl` / `seed_atl`. A chronic training load
+#: above ~200 TSS/day is not a human number, so 300 leaves headroom for a coach
+#: seeding from another platform's scale without letting a typo (or a NaN that
+#: pydantic's lax float let through) walk a nonsense series into every point.
+MAX_FORM_SEED = 300.0
 
 #: How far before the window `get_form` will walk to build the CTL entering it.
 #: The span cap alone does not bound the work: the walk starts at the earliest
@@ -127,10 +144,37 @@ _RESULT_FIELD_PROSE = {
     "finish_time_s": "finish time",
     "linked_activity_id": "linked ride",
 }
+#: `update_event`'s and `record_race_result`'s storage columns, named back for
+#: `updated_fields` (see `training.caller_fields`). `pre_result_status` is
+#: bookkeeping for the next retraction and no read surface exposes it;
+#: `record_race_result` takes `finish_time` and stores `finish_time_s`.
+_EVENT_STORAGE_COLUMNS: dict[str, str | None] = {"pre_result_status": None}
+_RESULT_STORAGE_COLUMNS: dict[str, str | None] = {
+    "pre_result_status": None,
+    "finish_time_s": "finish_time",
+}
 #: `rpe` is here because an unrated ride is a real state, same as no `note` —
 #: the write path still forces 1-10 when a value is given; clearing is the only
 #: way back to "not rated" once one was logged in error.
-CLEARABLE_ACTIVITY_FIELDS = ("feel", "note", "rpe")
+#:
+#: The measured channels are here because the null-preserving import merge and
+#: the placeholder fold together mean a spurious stored measurement (an NP of
+#: 450 from a bad sensor read) can only be corrected by a later *positive*
+#: payload — a re-sync of 0 or null never lowers it, and nothing else deletes a
+#: row's figure. The clear verb is the deliberate exception to "never overwrite
+#: with a null", and it holds until the platform next sends a positive value
+#: for that channel. `calories` is not here: it is import-only, and a legacy 0
+#: already reads as absent through `_positive`.
+CLEARABLE_ACTIVITY_FIELDS = (
+    "avg_hr",
+    "avg_power",
+    "feel",
+    "max_hr",
+    "max_power",
+    "normalized_power",
+    "note",
+    "rpe",
+)
 #: `linked_activity_id` is here because "no ride linked" is the state a
 #: mislinked session has to be able to return to. `link_activity` only ever
 #: re-links to another real ride, so a session auto-linked to the wrong one and
@@ -165,6 +209,8 @@ WEIGHT_LIMITS_KG = (25.0, 300.0)
 # question, not a limit: the two ranges genuinely overlap for adults.
 POUNDS_SUSPICION_KG = 120.0
 HR_LIMITS = (25, 240)
+HEIGHT_LIMITS_CM = (100.0, 250.0)
+BIRTH_YEAR_FLOOR = 1900
 
 _ACTIVITY_OUT_FIELDS = (
     "id",
@@ -189,7 +235,6 @@ _ACTIVITY_OUT_FIELDS = (
     "rpe",
     "feel",
     "note",
-    "flags_json",
     "imported_at",
 )
 
@@ -213,7 +258,6 @@ _IMPORT_FIELDS = (
     "normalized_power",
     "calories",
     "source",
-    "flags_json",
 )
 
 #: The activity columns every read needs. Naming them keeps `raw_json` — the
@@ -250,30 +294,17 @@ class CoachError(ValueError):
 
 def _project(row: sqlite3.Row | dict, fields: tuple[str, ...]) -> dict:
     source = row if isinstance(row, dict) else _dict(row) or {}
-    projected = {field: source.get(field) for field in fields}
-    if "flags_json" in projected:
-        # Handed back parsed. A caller comparing against a list should not have
-        # to know this column holds JSON in a text field.
-        raw = projected.pop("flags_json")
-        projected["flags"] = json.loads(raw) if raw else []
-    return projected
+    return {field: source.get(field) for field in fields}
 
 
 #: The fields on an activity row where a stored 0 or negative means "not
-#: measured" rather than "measured as zero" — the duration and physiological
-#: channels Garmin writes a placeholder into for a channel it did not record.
-#: `distance_m`/`elevation_gain_m`/`calories` stay raw: a trainer ride can
-#: genuinely log 0 there, and `garmin_import._PLACEHOLDER_ZERO_FIELDS` keeps
-#: them out of the write-time fold for the same reason.
-_ACTIVITY_GUARDED_FIELDS = (
-    "duration_s",
-    "moving_duration_s",
-    "avg_hr",
-    "max_hr",
-    "avg_power",
-    "max_power",
-    "normalized_power",
-)
+#: measured" rather than "measured as zero" — the same list the import folds at
+#: write time (`training.PLACEHOLDER_ZERO_FIELDS`). Only `distance_m` and
+#: `elevation_gain_m` stay raw: nothing computes from them and a trainer ride's
+#: 0 there is real. `calories` is guarded because its only computing reader
+#: (`nutrition._day_type_and_training_from_rows`) already reads it through
+#: `_positive`, so a stored 0 and a None mean the same thing.
+_ACTIVITY_GUARDED_FIELDS = PLACEHOLDER_ZERO_FIELDS
 
 
 def _activity_out(row: sqlite3.Row | dict) -> dict:
@@ -288,15 +319,11 @@ def _activity_out(row: sqlite3.Row | dict) -> dict:
     call site uses this instead, so the guard cannot be applied at some and
     missed at others.
 
-    `flags` is derived from this projection via `row_flags`, not read back
-    from the stored `flags_json` column: a row imported before the
-    placeholder-zero fold existed (or restored by `import_data` from an
-    export taken before it) can carry a placeholder in a guarded field beside
-    a `flags_json` computed when there was nothing to flag. Deriving on read
-    keeps the flags and the nulled fields below telling one story about one
-    row. `flags_json` itself is untouched by this — it is still written at
-    import time, and `export_data` and the merge diff in `import_activities`
-    read that stored snapshot, not this one.
+    `flags` is derived from this projection via `row_flags` on every read, so
+    the flags and the nulled fields below tell one story about one row even
+    when the row carries a placeholder from before the import fold or from an
+    older export. The `flags_json` column is legacy and unread; no code path
+    writes it.
     """
     out = _project(row, _ACTIVITY_OUT_FIELDS)
     out["flags"] = row_flags(out)
@@ -306,21 +333,13 @@ def _activity_out(row: sqlite3.Row | dict) -> dict:
 
 
 #: The fields on a lap row where a stored 0 or negative means "not measured"
-#: — the same reasoning as `_ACTIVITY_GUARDED_FIELDS`. `distance_m`/
-#: `elevation_gain_m` stay raw: a stored 0 there can be a real trainer datum.
-#: `avg_cadence` is left raw on purpose too: a 0 there is the same kind of
+#: — `PLACEHOLDER_ZERO_FIELDS` less `calories`, which laps do not carry.
+#: `distance_m`/`elevation_gain_m` stay raw: a stored 0 there can be a real
+#: trainer datum. `avg_cadence` is left raw on purpose too: a 0 there is the same kind of
 #: placeholder as the others, but cadence is not part of compliance scoring or
 #: any TSS method, so nothing downstream reads it as a measurement — there is
 #: no confident-wrong-number surface for it to sit next to.
-_LAP_GUARDED_FIELDS = (
-    "duration_s",
-    "moving_duration_s",
-    "avg_power",
-    "max_power",
-    "normalized_power",
-    "avg_hr",
-    "max_hr",
-)
+_LAP_GUARDED_FIELDS = tuple(field for field in PLACEHOLDER_ZERO_FIELDS if field != "calories")
 
 
 def _lap_out(row: sqlite3.Row | dict) -> dict:
@@ -437,7 +456,7 @@ def _blank_phrase(blanked: list[str]) -> str:
     sent.
     """
     names = ", ".join(sorted(blanked))
-    return f"{names} {'was' if len(blanked) == 1 else 'were'} given empty"
+    return f"{names} {_agree(len(blanked), 'was')} given empty"
 
 
 def _clear_notes(cleared: list[str], blanked: list[str], clearable: tuple[str, ...]) -> dict:
@@ -478,8 +497,8 @@ def _cleared_note(cleared: list[str]) -> dict:
     return {
         "cleared_fields": cleared,
         "cleared_note": (
-            f"{', '.join(cleared)} {'was' if len(cleared) == 1 else 'were'} erased and now "
-            f"hold{'s' if len(cleared) == 1 else ''} nothing. This is the only way to empty a "
+            f"{', '.join(cleared)} {_agree(len(cleared), 'was')} erased and now "
+            f"{_agree(len(cleared), 'hold')} nothing. This is the only way to empty a "
             "stored field; a blank value is ignored."
         ),
     }
@@ -519,8 +538,9 @@ def _non_negative(value: Any, what: str) -> float:
     """A distance or elevation cannot be negative; `_check_range` talks about zones and units,
     which is the wrong message for a field that just needs a floor. Shared by `add_event` and
     `update_event` so their two copies of the same check cannot drift apart. Takes the value
-    as given and coerces it here, so the refusal quotes what the caller sent (`'-1'`), not
-    the float it became."""
+    as given and coerces it here, so an in-process caller's refusal quotes what was sent
+    (`'-1'`), not the float it became. Over MCP the typed `float` parameter has already
+    coerced it, so the wire sees `got -1.0`."""
     number = _real_number(value, what)
     if number < 0:
         raise CoachError(f"{what} must be at least 0, got {value!r}")
@@ -540,6 +560,15 @@ def _whole_number(value: Any, what: str) -> int:
     naming the field and the value exactly as given."""
     try:
         return _training_whole_number(value, what)
+    except ValueError as exc:
+        raise CoachError(str(exc)) from exc
+
+
+def _row_id(value: Any, what: str) -> int:
+    """See `training.row_id`: a value that can be a row id, or a `CoachError`
+    naming the field and the value exactly as given."""
+    try:
+        return _training_row_id(value, what)
     except ValueError as exc:
         raise CoachError(str(exc)) from exc
 
@@ -822,6 +851,7 @@ def _find_activity(
 ) -> dict:
     """One activity by local id or Garmin id, or a refusal naming what was searched."""
     if activity_id is not None:
+        activity_id = _row_id(activity_id, "activity_id")
         row = conn.execute(
             "SELECT * FROM activities WHERE id = ? AND athlete_id = ?", (activity_id, athlete_id)
         ).fetchone()
@@ -1001,12 +1031,6 @@ def _unknown_sport_note(count: int) -> dict:
     }
 
 
-def _flags_json(row: dict) -> str | None:
-    """The stored form of an activity's data-quality flags."""
-    flags = row_flags(row)
-    return json.dumps(flags) if flags else None
-
-
 def _spec_of(row: dict) -> dict:
     return json.loads(row["spec_json"])
 
@@ -1170,13 +1194,13 @@ def update_profile(
     updates: dict[str, Any] = {}
     if height_cm is not None:
         height = _real_number(height_cm, "height_cm")
-        _check_range(height, (100.0, 250.0), "height", "cm")
+        _check_range(height, HEIGHT_LIMITS_CM, "height", "cm")
         updates["height_cm"] = height
     if birth_year is not None:
         # birth_year=[1] was a bare TypeError escaping _coach; a non-integral
         # float truncated silently onto a plausible year. Same shared guard.
         year = _whole_number(birth_year, "birth_year")
-        if not (1900 <= year <= date.today().year):
+        if not (BIRTH_YEAR_FLOOR <= year <= date.today().year):
             raise CoachError(f"birth_year of {year} is not a year an athlete was born in")
         updates["birth_year"] = year
     if gender is not None:
@@ -1207,7 +1231,7 @@ def update_profile(
         )
         row = conn.execute("SELECT * FROM athlete WHERE athlete_id = ?", (athlete_id,)).fetchone()
     return {
-        "updated_fields": sorted(updates),
+        "updated_fields": caller_fields(updates, {}),
         "athlete": _dict(row),
         **_clear_notes(cleared, blanked, CLEARABLE_PROFILE_FIELDS),
     }
@@ -1536,8 +1560,18 @@ def get_zones(as_of: str | None = None, athlete_id: int = DEFAULT_ATHLETE_ID) ->
 
 def _event_out(row: dict) -> dict:
     out = dict(row)
-    if out.get("finish_time_s"):
-        out["finish_time"] = format_duration(int(out["finish_time_s"]))
+    # Through `_positive`: the column carries no type constraint, so a legacy
+    # negative or a restored text value can be stored, and rendering either as a
+    # duration is a wrong time or a raised ValueError that takes every listing
+    # of the row down. The raw value is still reported; only the rendering is
+    # withheld.
+    seconds = _positive(out.get("finish_time_s"))
+    # `inf` passes `_positive` but cannot be turned into an int, and a fraction of a
+    # second would render as a zero-length finish.
+    if seconds is not None and math.isfinite(seconds) and int(seconds) > 0:
+        out["finish_time"] = format_duration(int(seconds))
+    # Bookkeeping for the next retraction; no caller can read or pass it back.
+    out.pop("pre_result_status", None)
     return out
 
 
@@ -1559,6 +1593,10 @@ def add_event(
     that is where `record_race_result`'s debriefs accumulate, and a debrief
     from the same event last year is the most specific information available
     when planning for it again.
+
+    A past date defaults the status to `completed`, and that completion records
+    no result: a later retraction in `record_race_result` never reverts it,
+    because it was not a result that completed it.
     """
     label = _text(name)
     if not label:
@@ -1611,6 +1649,7 @@ def update_event(
     `_stage_text`. `clear=["note"]` is the way to empty the note. The name is
     not clearable: an event without one is not a record, so it is replaced.
     """
+    event_id = _row_id(event_id, "event_id")
     updates: dict[str, Any] = {}
     if event_date is not None:
         updates["event_date"] = parse_date(event_date, "event_date").isoformat()
@@ -1622,6 +1661,10 @@ def update_event(
         updates["priority"] = _one_of(priority.upper(), EVENT_PRIORITIES, "priority")
     if status is not None:
         updates["status"] = _one_of(status, EVENT_STATUSES, "status")
+        # A status written by hand supersedes what `record_race_result`
+        # recorded about the status it auto-completed FROM; a later retraction
+        # must not revert past the caller's word.
+        updates["pre_result_status"] = None
     blanked = _stage_text(updates, {"name": name, "note": note})
     cleared = _stage_clear(updates, clear, CLEARABLE_EVENT_FIELDS, blanked)
     if not updates:
@@ -1639,11 +1682,14 @@ def update_event(
             (*updates.values(), now_utc(), event_id),
         )
         stored = conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
-    return {
-        "updated_fields": sorted(updates),
-        "stored": _event_out(_dict(stored) or {}),
-        **_clear_notes(cleared, blanked, CLEARABLE_EVENT_FIELDS),
-    }
+        # Built before the block commits: a projection error after the UPDATE
+        # would report a refusal for a write the database already holds.
+        response = {
+            "updated_fields": caller_fields(updates, _EVENT_STORAGE_COLUMNS),
+            "stored": _event_out(_dict(stored) or {}),
+            **_clear_notes(cleared, blanked, CLEARABLE_EVENT_FIELDS),
+        }
+    return response
 
 
 def list_events(
@@ -1743,12 +1789,15 @@ def record_race_result(
 
     Retracting all three at once, on a call that actually cleared something
     and left the event with no result at all, reverts `status` from
-    `completed` back to `upcoming` — the same way a result completed it,
-    undone — unless `status` is given explicitly in the same call. Otherwise
-    the full retraction recommended above leaves a `completed` event with no
-    time, no ride and no debrief, which is not a state a result ever produces
-    on its own. The response names the revert in `status_reverted_note`. A
-    call that cleared nothing never reverts status this way, whatever result
+    `completed` back to the status a result completed it from (`upcoming`),
+    unless `status` is given explicitly in the same call. It reverts only a
+    completion a result produced: the status a result auto-completed the event
+    FROM is recorded, and a hand status write (here or in `update_event`)
+    consumes that record. An event completed by `add_event`'s past-date
+    default, by a hand status write, or before that record existed keeps
+    `completed`, and the response says so in `status_kept_note` — there is
+    nothing to revert to. The response names a revert in `status_reverted_note`.
+    A call that cleared nothing never reverts status this way, whatever result
     fields happen to be empty — a bare existence probe on an event a
     past-dated `add_event` already completed with no result must not rewrite
     it to `upcoming`.
@@ -1756,6 +1805,7 @@ def record_race_result(
     A call carrying no result at all writes nothing, including the status: an
     upcoming event is completed by a result, not by being asked about.
     """
+    event_id = _row_id(event_id, "event_id")
     # Omitted means "leave it alone", not "completed". Adding a debrief to a
     # race the athlete abandoned used to quietly rewrite it as finished — and
     # nothing in the response said so. An upcoming event is completed only by a
@@ -1835,14 +1885,26 @@ def record_race_result(
         # gate did not actually count.
         retracted_fields = [field for field in cleared if event.get(field) is not None]
         retracted = bool(retracted_fields)
-        status_reverted = (
+        # A retraction that left no result on a `completed` event: the
+        # revert's precondition. Whether it can revert is a separate question,
+        # answered by `recorded` — computed once so the revert and the kept
+        # note are exact complements and can never both fire, or neither.
+        retracting_completed = (
             retracted
             and no_result_left
             and "status" not in updates
             and event["status"] == "completed"
         )
+        # The status a result auto-completed this event FROM, if one did and
+        # nothing has written status since. NULL is "no result completed it".
+        recorded = event.get("pre_result_status")
+        status_reverted = retracting_completed and recorded is not None
         if status_reverted:
-            updates["status"] = "upcoming"
+            updates["status"] = recorded
+            updates["pre_result_status"] = None
+        elif "status" in updates:
+            # The caller's word supersedes the record, as in `update_event`.
+            updates["pre_result_status"] = None
 
         # After the fields, not before them, and on the result itself rather
         # than on "did anything change". Auto-completing first meant a bare
@@ -1856,6 +1918,9 @@ def record_race_result(
             # No result recorded yet, so filing one completes it. An event
             # already marked abandoned or dns keeps that: it is the outcome.
             updates["status"] = "completed"
+            # Recorded so a full retraction can undo exactly this and nothing
+            # else; see `_migrate_8_pre_result_status`.
+            updates["pre_result_status"] = event["status"]
 
         if updates:
             assignments = ", ".join(f"{key} = ?" for key in updates)
@@ -1869,12 +1934,13 @@ def record_race_result(
         # write is what gets skipped, not the answer.
         stored = _dict(conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone())
         load = _activity_load(History(conn, athlete_id), activity).as_dict() if activity else None
-
-    result: dict[str, Any] = {
-        "stored": _event_out(stored or {}),
-        "updated_fields": sorted(updates),
-        **_clear_notes(cleared, blanked, CLEARABLE_RESULT_FIELDS),
-    }
+        # Built before the block commits: a projection error after the UPDATE
+        # would report a refusal for a write the database already holds.
+        result: dict[str, Any] = {
+            "stored": _event_out(stored or {}),
+            "updated_fields": caller_fields(updates, _RESULT_STORAGE_COLUMNS),
+            **_clear_notes(cleared, blanked, CLEARABLE_RESULT_FIELDS),
+        }
     if "status" not in updates:
         result["status_unchanged"] = (
             f"'{event['name']}' stays {event['status']}. Pass status explicitly to change it."
@@ -1882,17 +1948,25 @@ def record_race_result(
             else f"'{event['name']}' stays {event['status']}, and nothing else was given. "
             "Pass a finish time, a debrief, an activity, or an explicit status."
         )
-    if status_reverted:
+    if retracting_completed:
         # Named from `retracted_fields` — the fields that were both in `cleared`
         # and actually held a value on the stored row — not the fixed three, so
         # a debrief-only retraction does not claim a finish time and a linked
         # ride were cleared too.
         names = [_RESULT_FIELD_PROSE[field] for field in retracted_fields]
         joined = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+    if status_reverted:
         result["status_reverted_note"] = (
             f"'{event['name']}' had its {joined} cleared, leaving no result — so status "
-            "reverted from completed to upcoming rather than standing over nothing. Pass "
+            f"reverted from completed to {recorded} rather than standing over nothing. Pass "
             "status explicitly ('abandoned', 'dns') if that is what actually happened."
+        )
+    elif retracting_completed:
+        result["status_kept_note"] = (
+            f"'{event['name']}' had its {joined} cleared and status stays completed: no "
+            "result completed it (it was completed by hand, by add_event's past-date "
+            "default, or before that was recorded), so there is nothing to revert to. Pass "
+            "status explicitly ('upcoming', 'abandoned', 'dns') if that is wrong."
         )
     if activity is not None:
         result["linked_activity"] = _activity_out(activity)
@@ -1976,8 +2050,9 @@ def import_activities(payload: Any, athlete_id: int = DEFAULT_ATHLETE_ID) -> dic
                 (athlete_id, row["garmin_activity_id"]),
             ).fetchone()
 
+            # Flags are derived from the row on every read; the `flags_json`
+            # column is legacy and unread, so nothing writes it here.
             if existing is None:
-                row["flags_json"] = _flags_json(row)
                 columns = [
                     "athlete_id",
                     "garmin_activity_id",
@@ -1994,7 +2069,8 @@ def import_activities(payload: Any, athlete_id: int = DEFAULT_ATHLETE_ID) -> dic
                     values,
                 )
                 stored = conn.execute(
-                    "SELECT * FROM activities WHERE id = ?", (cursor.lastrowid,)
+                    f"SELECT {_ACTIVITY_SELECT} FROM activities WHERE id = ?",
+                    (cursor.lastrowid,),
                 ).fetchone()
                 inserted.append(_activity_out(stored))
                 continue
@@ -2016,7 +2092,6 @@ def import_activities(payload: Any, athlete_id: int = DEFAULT_ATHLETE_ID) -> dic
             # day — while the stored start_time_local still said otherwise and
             # the flag stayed clear, because the flag reads the start times.
             merged["local_date"] = local_date_of(merged)
-            merged["flags_json"] = _flags_json(merged)
             changes = {
                 field: merged.get(field)
                 for field in _IMPORT_FIELDS
@@ -2034,10 +2109,14 @@ def import_activities(payload: Any, athlete_id: int = DEFAULT_ATHLETE_ID) -> dic
                 (*changes.values(), raw, stamp, current["id"]),
             )
             stored = conn.execute(
-                "SELECT * FROM activities WHERE id = ?", (current["id"],)
+                f"SELECT {_ACTIVITY_SELECT} FROM activities WHERE id = ?", (current["id"],)
             ).fetchone()
             entry = _activity_out(stored)
-            entry["changed_fields"] = sorted(changes)
+            # `local_date` stays named though it is derived: it is the key every
+            # date tool selects by and, for an identical payload, equals the
+            # stored value — so it is never a phantom, and a re-sync that moves a
+            # ride's day is a change the caller must be told about.
+            entry["changed_fields"] = caller_fields(changes, {})
             updated.append(entry)
 
     result: dict[str, Any] = {
@@ -2146,9 +2225,9 @@ def import_activity_laps(
     # wrong-ride import through in silence.
     # A stored zero goes with the null, not with the real durations. Manual
     # entries and thin payloads carry `"duration": 0`, and `normalize_activity`
-    # now stores NULL for it rather than the 0 as given — this `_positive` read
-    # is defence for a row imported before that fold existed, or restored by
-    # `import_data` from an export taken before it. Without it, reading a
+    # stores NULL for a placeholder zero — this `_positive` read is defence for
+    # a row stored before the fold or restored by `import_data` from an older
+    # export. Without it, reading a
     # placeholder as a length made the ride's own splits get accused of
     # belonging to a different ride — the zero-versus-null rule one comparison
     # over: a placeholder zero is not a measurement, and comparing against it
@@ -2210,6 +2289,12 @@ def annotate_activity(
     anything about how a session went. A blank `feel` or `note` leaves the
     stored one alone rather than erasing it — see `_stage_text`; to empty one
     that was stored against the wrong ride, pass `clear=["note"]`.
+
+    `clear` also erases a measured channel (`normalized_power`, `avg_power`,
+    `max_power`, `avg_hr`, `max_hr`) that was stored wrong: an import never
+    lowers a stored measurement, so a bogus NP could otherwise only be replaced
+    by a later positive payload. The erase holds until the platform next sends
+    a positive value for that channel.
     """
     updates: dict[str, Any] = {}
     if rpe is not None:
@@ -2225,7 +2310,9 @@ def annotate_activity(
     blanked = _stage_text(updates, {"feel": feel, "note": note})
     cleared = _stage_clear(updates, clear, CLEARABLE_ACTIVITY_FIELDS, blanked)
     if not updates:
-        raise CoachError(_nothing_given(blanked, "nothing to store — pass rpe, feel or note"))
+        raise CoachError(
+            _nothing_given(blanked, "nothing to store — pass rpe, feel, note or clear")
+        )
 
     with open_db() as conn:
         activity = _find_activity(conn, athlete_id, activity_id, garmin_activity_id)
@@ -2234,9 +2321,11 @@ def annotate_activity(
             f"UPDATE activities SET {assignments}, annotated_at = ? WHERE id = ?",
             (*updates.values(), now_utc(), activity["id"]),
         )
-        stored = conn.execute("SELECT * FROM activities WHERE id = ?", (activity["id"],)).fetchone()
+        stored = conn.execute(
+            f"SELECT {_ACTIVITY_SELECT} FROM activities WHERE id = ?", (activity["id"],)
+        ).fetchone()
     return {
-        "updated_fields": sorted(updates),
+        "updated_fields": caller_fields(updates, {}),
         "stored": _activity_out(stored),
         **_clear_notes(cleared, blanked, CLEARABLE_ACTIVITY_FIELDS),
     }
@@ -2364,6 +2453,7 @@ def link_activity(
     unlink with `update_planned_workout(clear=["linked_activity_id"])`, then
     set the status the session deserves.
     """
+    planned_workout_id = _row_id(planned_workout_id, "planned_workout_id")
     with open_db() as conn:
         planned = _dict(
             conn.execute(
@@ -2455,7 +2545,8 @@ def link_activity(
             # auto-completed the session and nothing has written status since
             # (update_planned_workout nulls it the moment a caller passes
             # `status` by hand). An unlink can then revert to it directly,
-            # with no guessing from `pushed_to`. Only written on this branch
+            # with no guessing from `pushed_to` (a `pushed_to` written later
+            # upgrades a recorded `planned` to `pushed`). Only written on this branch
             # — a re-link of an already-`completed` session is a mislink
             # correction, not a fresh completion, and must not overwrite
             # whatever the first link recorded.
@@ -2491,16 +2582,17 @@ def link_activity(
             ).fetchone()
         )
         load = _activity_load(History(conn, athlete_id), chosen).as_dict()
-
-    result: dict[str, Any] = {
-        "linked": True,
-        "planned_workout": _planned_summary(stored or {}),
-        "activity": _activity_out(chosen),
-        "activity_load": load,
-        "next_step": (
-            "Call compliance_report to compare what was prescribed against what was ridden."
-        ),
-    }
+        # Built before the block commits: a projection error after the UPDATE
+        # would report a refusal for a link the database already holds.
+        result: dict[str, Any] = {
+            "linked": True,
+            "planned_workout": _planned_summary(stored or {}),
+            "activity": _activity_out(chosen),
+            "activity_load": load,
+            "next_step": (
+                "Call compliance_report to compare what was prescribed against what was ridden."
+            ),
+        }
     if status_note:
         result["status_unchanged"] = status_note
     if date_note:
@@ -2644,17 +2736,21 @@ def update_planned_workout(
     all — invisible to `planned_not_ridden` (no AUTO_COMPLETABLE status left to
     walk back from) and to `ridden_not_planned` (there is no ride). Clearing a
     real link with no explicit `status` in the same call reverts `status` from
-    `completed` back to the exact status `link_activity` auto-completed it
-    FROM — `planned` or `pushed` — but only when nothing has set `status` by
-    hand since that link; the response says so in `status_reverted_note`.
-    Passing `status` here, in any earlier call since the link, or the link
-    never having auto-completed the session (it was already `completed` by
-    hand when linked), all mean the same thing: there is no recorded
-    link-status to revert to, so `completed` is kept and the response says so
-    in `status_kept_note` instead. A re-link that only corrects which ride is
-    attached keeps the first link's record, so unlinking after it still
-    reverts. Pass `status` explicitly to set anything else.
+    `completed` back to the status `link_activity` auto-completed it FROM —
+    `planned` or `pushed` — but only when nothing has set `status` by hand
+    since that link; the response says so in `status_reverted_note`. A
+    `pushed_to` written while the session is linked upgrades a recorded
+    `planned` to `pushed`, since a session on a platform was sent. A `status`
+    given in the same call is simply applied, with no note. With no `status`
+    and no recorded pre-link status — a hand status write since the link, a
+    link that never auto-completed the session (it was already `completed`
+    when linked), or a link that predates the record — there is nothing to
+    revert to, so `completed` is kept and the response says so in
+    `status_kept_note`. A re-link that only corrects which ride is attached
+    keeps the first link's record, so unlinking after it still reverts. Pass
+    `status` explicitly to set anything else.
     """
+    planned_workout_id = _row_id(planned_workout_id, "planned_workout_id")
     updates: dict[str, Any] = {}
     if status is not None:
         updates["status"] = _one_of(status, PLANNED_STATUSES, "status")
@@ -2673,7 +2769,7 @@ def update_planned_workout(
     blanked = _stage_text(updates, {"note": note})
     if linked_activity_id is not None:
         # linked_activity_id=[1] was a bare TypeError escaping _coach.
-        updates["linked_activity_id"] = _whole_number(linked_activity_id, "linked_activity_id")
+        updates["linked_activity_id"] = _row_id(linked_activity_id, "linked_activity_id")
     # After every field is staged, so that asking to set and to clear the same
     # one is caught as the contradiction it is rather than silently resolved by
     # whichever line ran last.
@@ -2706,46 +2802,47 @@ def update_planned_workout(
             # with "pass either activity_id or garmin_activity_id".
             _find_activity(conn, athlete_id, updates["linked_activity_id"], None)
 
+        # The link's record, as of this call: a status written in this call
+        # supersedes it, so there is none to read.
+        recorded = None if "status" in updates else row["pre_link_status"]
+        if pushed_to is not None and recorded == "planned":
+            # A push written after the link means the session is on a
+            # platform. Reverting an unlink to `planned` would tell the
+            # athlete it was never sent and invite a duplicate push. Only a
+            # record saying `planned` is upgraded, so a `pushed_to` that
+            # predates the link (and a session with no record) changes nothing.
+            recorded = "pushed"
+            updates["pre_link_status"] = "pushed"
+
         # `"linked_activity_id" in cleared` is true even when the column was
         # already NULL, so this also requires a link to have actually
         # existed — otherwise a manually `completed` session with no link
         # (ridden on another app) had its status reverted by an unrelated
         # clear. An explicit `status` in the same call always wins, and so
-        # does `row["pre_link_status"] is None`: that column is non-NULL only
-        # while "this link auto-completed the session and nothing has
-        # written status since" is true (link_activity sets it, any hand
-        # status write above nulls it), so a NULL here means there is no
-        # recorded link-status left to revert to — the row predates the
-        # column, or a hand status write already consumed it.
-        status_reverted = (
+        # does a NULL record: a recorded status is non-NULL only while "this
+        # link auto-completed the session and nothing has written status
+        # since" is true, so NULL means there is nothing to revert to.
+        # Computed once, so the revert and the kept note below are exact
+        # complements.
+        unlinking_completed = (
             "linked_activity_id" in cleared
             and row["linked_activity_id"] is not None
             and "status" not in updates
             and row["status"] == "completed"
-            and row["pre_link_status"] is not None
         )
+        status_reverted = unlinking_completed and recorded is not None
         if status_reverted:
-            # Read back the exact status `link_activity` auto-completed FROM,
-            # rather than re-deriving a guess from `pushed_to` — which cannot
-            # tell "never pushed" apart from "pushed, then walked back to
-            # planned" (`pushed_to` lingers; it is not clearable). Cleared in
-            # the same UPDATE: it is only ever evidence about the link that
-            # is now undone.
-            reverted_status = row["pre_link_status"]
-            updates["pre_link_status"] = None
+            # The status `link_activity` auto-completed FROM (upgraded to
+            # `pushed` by a later push), not a guess from `pushed_to`, which
+            # cannot tell "never pushed" apart from "pushed, then walked back
+            # to planned" (`pushed_to` lingers; it is not clearable).
+            reverted_status = recorded
             updates["status"] = reverted_status
-
-        # `pre_link_status` is only ever evidence about the link this call just
-        # cleared, so it goes stale the moment `linked_activity_id` does —
-        # whether or not this same call also reverted `status`. Left behind on
-        # an explicit-`status` unlink (or on clearing a link that never
-        # auto-completed), a later link-then-unlink cycle with no explicit
-        # status could read it back as if it described the wrong link, under
-        # the stronger "the same way link_activity set it" wording that record
-        # cannot stand behind. Cleared here unconditionally instead, once per
-        # clear; the `status_reverted` branch above may have already staged
-        # this same None, which is harmless.
-        if "linked_activity_id" in cleared and row["pre_link_status"] is not None:
+        # The record is only ever evidence about the link this call cleared,
+        # so it goes stale the moment `linked_activity_id` does — reverted or
+        # not. Left behind, a later link-then-unlink cycle could read it back
+        # as if it described the wrong link.
+        if "linked_activity_id" in cleared:
             updates["pre_link_status"] = None
 
         assignments = ", ".join(f"{key} = ?" for key in updates)
@@ -2758,13 +2855,17 @@ def update_planned_workout(
                 "SELECT * FROM planned_workouts WHERE id = ?", (planned_workout_id,)
             ).fetchone()
         )
+        # Projected before the block commits: `_planned_summary` parses stored
+        # JSON, and a failure after the UPDATE would report a refusal for a
+        # write — or a revert — the database already holds.
+        summary = _planned_summary(stored or {})
 
     result: dict[str, Any] = {
         "updated": True,
         # `pre_link_status` is bookkeeping for the next unlink, and a spec is
         # stored as two columns; none of the three is a name the caller passed.
         "updated_fields": caller_fields(updates, _PLANNED_STORAGE_COLUMNS),
-        "planned_workout": _planned_summary(stored or {}),
+        "planned_workout": summary,
         **_clear_notes(cleared, blanked, CLEARABLE_PLANNED_FIELDS),
     }
     if warnings:
@@ -2777,23 +2878,18 @@ def update_planned_workout(
     if status_reverted:
         result["status_reverted_note"] = (
             f"linked_activity_id was cleared with no explicit status, so status reverted from "
-            f"completed to {reverted_status} — the same way link_activity set it, undone. "
+            f"completed to {reverted_status}, the status it held before the link (a push "
+            "written after the link counts). "
             "A completed session with no ride at all would otherwise be invisible to both "
             "deviation lists in get_week. Pass status explicitly ('missed', 'skipped') if that "
             "is what actually happened."
         )
-    elif (
-        "linked_activity_id" in cleared
-        and row["linked_activity_id"] is not None
-        and "status" not in updates
-        and row["status"] == "completed"
-        and row["pre_link_status"] is None
-    ):
+    elif unlinking_completed:
         result["status_kept_note"] = (
-            "linked_activity_id was cleared and status stays completed: this link did not set "
-            "it — it was set by hand, or the link predates the recorded pre-link status — so "
-            "nothing was reverted. Pass status explicitly ('planned', 'missed', 'skipped') if "
-            "that is wrong."
+            "linked_activity_id was cleared and status stays completed: there is no recorded "
+            "pre-link status to revert to (set by hand, or linked before that was recorded), "
+            "so nothing was reverted. Pass status explicitly ('planned', 'missed', 'skipped') "
+            "if that is wrong."
         )
     return result
 
@@ -3029,6 +3125,13 @@ def get_week(
 # --------------------------------------------------------------------------
 
 
+def _form_seed(value: Any, what: str) -> float:
+    number = _real_number(value, what)
+    if not (0 <= number <= MAX_FORM_SEED):
+        raise CoachError(f"{what} must be between 0 and {MAX_FORM_SEED:g}, got {value!r}")
+    return number
+
+
 def compute_load(
     start: str | None = None,
     end: str | None = None,
@@ -3074,7 +3177,7 @@ def compute_load(
     params: list[Any] = [athlete_id]
     if activity_ids:
         clauses.append(f"id IN ({', '.join('?' for _ in activity_ids)})")
-        params.extend(_whole_number(value, "activity_ids") for value in activity_ids)
+        params.extend(_row_id(value, "activity_ids") for value in activity_ids)
     if start:
         clauses.append("local_date >= ?")
         params.append(parse_date(start, "start").isoformat())
@@ -3148,7 +3251,8 @@ def get_form(
     days the numbers are still climbing out of their starting value and are
     reported as `warmup_incomplete`: an athlete whose first import is three
     weeks old has a CTL that says more about the import date than about them.
-    Pass `seed_ctl`/`seed_atl` if better starting values are known.
+    Pass `seed_ctl`/`seed_atl` if better starting values are known; each is
+    refused outside 0..`MAX_FORM_SEED` (300), and a NaN or infinite one by name.
 
     At most five years (`MAX_FORM_SPAN_DAYS`) in one call: this walks a day at
     a time and returns a point for each, so an unbounded "all history" window
@@ -3172,6 +3276,8 @@ def get_form(
     heart rate here — and it is worth finding the cause rather than splitting
     the difference between two numbers, only one of which you can explain.
     """
+    seed_ctl = _form_seed(seed_ctl, "seed_ctl")
+    seed_atl = _form_seed(seed_atl, "seed_atl")
     first = parse_date(start, "start")
     last = parse_date(end, "end")
     if last < first:
@@ -3422,6 +3528,7 @@ def compliance_report(
     clean warmup in front of five no-power intervals is not evidence the
     intervals were ridden — else `as_prescribed`.
     """
+    planned_workout_id = _row_id(planned_workout_id, "planned_workout_id")
     with open_db() as conn:
         planned = _dict(
             conn.execute(
@@ -3665,6 +3772,153 @@ def export_data(athlete_id: int | None = None) -> dict:
     }
 
 
+def _birth_year_limits() -> tuple[float, float]:
+    # A call, not a constant: the ceiling is this year, and a server that
+    # stays up over New Year must not refuse a birth year the write tool takes.
+    return (BIRTH_YEAR_FLOOR, date.today().year)
+
+
+#: A measured column with no ceiling the write side agrees on: a floor of 0,
+#: type and finiteness. A logged ingredient can reach 5000 g x 900 kcal/100 g,
+#: and an estimate is capped lower, so no one constant fits `food_log`.
+_AT_LEAST_ZERO = (0.0, math.inf)
+
+#: SQLite's INTEGER is signed 64-bit. Past it the driver raises an
+#: `OverflowError` that names no cell, after the delete sweep.
+_SQLITE_INT = (-(2**63), 2**63 - 1)
+
+#: The numeric cells a restore checks, per table: column -> (kind, limits,
+#: nullable). Limits are the ones the write tools enforce, so a restored
+#: database cannot hold what the tools would have refused. `limits` is a range,
+#: a callable returning one, or None for "type and finiteness only". `nullable`
+#: follows the schema: a NOT NULL column that is null or absent is refused here,
+#: because the constraint would otherwise fire mid-transaction.
+#:
+#: `events.finish_time_s` has no range beyond SQLite's own on purpose. Every
+#: pre-0.3.0 release could store a 0 or negative placeholder there and the read
+#: side already treats it as absent, so refusing the restore over one would lose
+#: the whole database to protect a value nothing trusts. Text or a list is still
+#: refused: that is corruption, not a legacy.
+_RESTORE_NUMERIC_COLUMNS: dict[str, dict[str, tuple[str, Any, bool]]] = {
+    "athlete": {
+        "height_cm": ("real", HEIGHT_LIMITS_CM, True),
+        "birth_year": ("int", _birth_year_limits, True),
+    },
+    "ftp_history": {"value_watts": ("int", FTP_PLAUSIBLE_W, False)},
+    "weight_history": {"value_kg": ("real", WEIGHT_LIMITS_KG, False)},
+    "hr_history": {
+        "threshold_hr": ("int", HR_LIMITS, True),
+        "max_hr": ("int", HR_LIMITS, True),
+        "resting_hr": ("int", HR_LIMITS, True),
+    },
+    "events": {"finish_time_s": ("int", _SQLITE_INT, True)},
+    "nutrition_goals": {
+        "target_weight_kg": ("real", WEIGHT_LIMITS_KG, True),
+        "milestone_weight_kg": ("real", WEIGHT_LIMITS_KG, True),
+        "rate_kg_per_week": ("real", RATE_KG_PER_WEEK_LIMITS, True),
+    },
+    "ingredients": {
+        "kcal_100g": ("real", KCAL_100G_LIMITS, False),
+        "protein_100g": ("real", MACRO_100G_LIMITS, False),
+        "fiber_100g": ("real", MACRO_100G_LIMITS, False),
+        "carbs_100g": ("real", MACRO_100G_LIMITS, True),
+        "fat_100g": ("real", MACRO_100G_LIMITS, True),
+        "sat_fat_100g": ("real", MACRO_100G_LIMITS, True),
+        "sugar_100g": ("real", MACRO_100G_LIMITS, True),
+        "salt_100g": ("real", MACRO_100G_LIMITS, True),
+        "default_portion_g": ("real", GRAMS_LIMITS, True),
+        "package_price": ("real", PACKAGE_PRICE_LIMITS, True),
+        "package_weight_g": ("real", PACKAGE_WEIGHT_G_LIMITS, True),
+    },
+    "meal_items": {"grams": ("real", GRAMS_LIMITS, False)},
+    # protein_g / fiber_g are nullable here (migration 5) and NOT NULL in
+    # daily_targets: an unstated figure on a free-form estimate is not a zero.
+    "food_log": {
+        "kcal": ("real", _AT_LEAST_ZERO, False),
+        "protein_g": ("real", _AT_LEAST_ZERO, True),
+        "fiber_g": ("real", _AT_LEAST_ZERO, True),
+        "grams": ("real", _AT_LEAST_ZERO, True),
+        "carbs_g": ("real", _AT_LEAST_ZERO, True),
+        "fat_g": ("real", _AT_LEAST_ZERO, True),
+        "cost": ("real", _AT_LEAST_ZERO, True),
+    },
+    "daily_targets": {
+        "kcal": ("real", _AT_LEAST_ZERO, False),
+        "protein_g": ("real", _AT_LEAST_ZERO, False),
+        "fiber_g": ("real", _AT_LEAST_ZERO, False),
+    },
+}
+
+
+def _restore_bound(bound: float) -> str:
+    return str(bound) if isinstance(bound, int) else f"{bound:g}"
+
+
+def _validate_restore(tables: dict) -> dict[str, list[dict]]:
+    """Refuse a payload whose shape or numeric cells could not have come from
+    `export_data` plus the write tools, and return the rows to insert. Runs on
+    the payload alone, before the database is opened, so a refusal has deleted
+    nothing by construction.
+
+    The measured columns carry no CHECK constraint, so anything a hand edit put
+    there would otherwise restore cleanly and fail later, far from the cause: a
+    bare `TypeError` out of `macros_for` past `_coach`'s catch, a negative
+    calorie count frozen into the food log, a text FTP that takes down every
+    zone read.
+
+    The returned rows carry the coerced numbers, not the cells they were read
+    from: `float()` and `int()` accept full-width digits and underscores that
+    SQLite's column affinity leaves as TEXT, so inserting the checked cell
+    would store exactly the text this function exists to keep out.
+    """
+    for table in _EXPORT_TABLES:
+        rows = tables.get(table) or []
+        if not isinstance(rows, list):
+            raise CoachError(f"tables.{table} must be a list of rows")
+        for index, row in enumerate(rows):
+            if not isinstance(row, dict):
+                raise CoachError(
+                    f"tables.{table}[{index}] is a {type(row).__name__}, not a row object. "
+                    "This is not export_data output; nothing was restored."
+                )
+    checked: dict[str, list[dict]] = {}
+    for table in _EXPORT_TABLES:
+        columns = _RESTORE_NUMERIC_COLUMNS.get(table, {})
+        rows = []
+        for index, source in enumerate(tables.get(table) or []):
+            row = dict(source)
+            for column, (kind, limits, nullable) in columns.items():
+                what = f"tables.{table}[{index}].{column}"
+                value = row.get(column)
+                if value is None:
+                    if not nullable:
+                        raise CoachError(f"{what} must not be null")
+                    continue
+                number = _real_number(value, what)
+                if kind == "int":
+                    number = _whole_number(value, what)
+                if callable(limits):
+                    limits = limits()
+                if limits is not None:
+                    low, high = limits
+                    if high == math.inf:
+                        if number < low:
+                            raise CoachError(
+                                f"{what} must be at least {_restore_bound(low)}, got {value!r} "
+                                "— nothing was restored. Fix the cell in the export, or re-export."
+                            )
+                    elif not (low <= number <= high):
+                        raise CoachError(
+                            f"{what} of {value!r} is outside "
+                            f"{_restore_bound(low)}-{_restore_bound(high)} — nothing was "
+                            "restored. Fix the cell in the export, or re-export."
+                        )
+                row[column] = number
+            rows.append(row)
+        checked[table] = rows
+    return checked
+
+
 def import_data(data: dict, force: bool = False, expected_digest: str | None = None) -> dict:
     """Restore a database from `export_data` output. Refuses to overwrite by default.
 
@@ -3679,6 +3933,21 @@ def import_data(data: dict, force: bool = False, expected_digest: str | None = N
 
     An export from a newer schema than this build understands is refused
     outright — the missing columns would be dropped silently on insert.
+
+    Numeric cells are checked before anything is deleted, and a bad one is
+    refused by table, row and column. Every measured column of `athlete`,
+    `ftp_history`, `weight_history`, `hr_history`, `events`, `nutrition_goals`,
+    `ingredients`, `meal_items`, `food_log` and `daily_targets` is validated:
+    against the range the write tool enforces where there is one (FTP, weight,
+    HR, height, birth year, the ingredient figures, a meal's grams, a goal's
+    weights and rate), and for the food log and daily targets against a floor
+    of 0. A NOT NULL column that is null or absent is refused the same way. The
+    number that was checked is what gets inserted, so text SQLite's affinity
+    would leave as TEXT never reaches a table. `events.finish_time_s` is the
+    exception: a legacy 0 or negative placeholder restores as it always did and
+    reads as absent, and only SQLite's own 64-bit range bounds it.
+
+    Every refusal is raised as a `CoachError`.
     """
     if not isinstance(data, dict) or not isinstance(data.get("tables"), dict):
         raise CoachError("data must be the object returned by export_data (with a 'tables' key)")
@@ -3686,27 +3955,21 @@ def import_data(data: dict, force: bool = False, expected_digest: str | None = N
     if expected_digest is not None:
         actual = payload_digest(data)
         if actual != expected_digest.strip():
-            return {
-                "restored": False,
-                "reason": (
-                    f"this payload digests to {actual} but {expected_digest.strip()} was "
-                    "expected — it is not the export it claims to be. Nothing was changed."
-                ),
-            }
+            raise CoachError(
+                f"this payload digests to {actual} but {expected_digest.strip()} was "
+                "expected — it is not the export it claims to be. Nothing was changed."
+            )
 
     raw_version = data.get("schema_version")
     exported_version = 0 if raw_version is None else _whole_number(raw_version, "schema_version")
     if exported_version > CURRENT_SCHEMA_VERSION:
-        return {
-            "restored": False,
-            "reason": (
-                f"the export is from schema v{exported_version} and this build understands "
-                f"v{CURRENT_SCHEMA_VERSION}. Restoring it would drop the columns this build "
-                "does not know about. Upgrade first."
-            ),
-        }
+        raise CoachError(
+            f"the export is from schema v{exported_version} and this build understands "
+            f"v{CURRENT_SCHEMA_VERSION}. Restoring it would drop the columns this build "
+            "does not know about. Upgrade first."
+        )
 
-    tables = data["tables"]
+    tables = _validate_restore(data["tables"])
     with open_db() as conn:
         existing = {
             table: conn.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()["n"]
@@ -3714,16 +3977,12 @@ def import_data(data: dict, force: bool = False, expected_digest: str | None = N
         }
         occupied = {table: count for table, count in existing.items() if count}
         if occupied and not force:
-            return {
-                "restored": False,
-                "reason": (
-                    "the database already holds data "
-                    f"({', '.join(f'{table}: {count}' for table, count in occupied.items())}). "
-                    "Restoring replaces all of it. Pass force=true if that is the intent — "
-                    "and export the current contents first."
-                ),
-                "existing_counts": existing,
-            }
+            raise CoachError(
+                "the database already holds data "
+                f"({', '.join(f'{table}: {count}' for table, count in occupied.items())}). "
+                "Restoring replaces all of it. Pass force=true if that is the intent — "
+                "and export the current contents first."
+            )
 
         # Children before parents, so foreign keys hold at every step.
         for table in reversed(_EXPORT_TABLES):
@@ -3732,14 +3991,6 @@ def import_data(data: dict, force: bool = False, expected_digest: str | None = N
         counts: dict[str, int] = {}
         for table in _EXPORT_TABLES:
             rows = tables.get(table) or []
-            if not isinstance(rows, list):
-                raise CoachError(f"tables.{table} must be a list of rows")
-            for index, row in enumerate(rows):
-                if not isinstance(row, dict):
-                    raise CoachError(
-                        f"tables.{table}[{index}] is a {type(row).__name__}, not a row object. "
-                        "This is not export_data output; nothing was restored."
-                    )
             columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
             for row in rows:
                 usable = {key: value for key, value in row.items() if key in columns}
