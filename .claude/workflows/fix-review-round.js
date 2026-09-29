@@ -29,7 +29,12 @@ and must be catchable by _coach's handler set (no bare AssertionError/OverflowEr
 migrations are append-only; golden files change only deliberately. Gate:
 .venv/bin/ruff check . && .venv/bin/ruff format --check . && .venv/bin/python -m pytest -q
 (offline suite must stay green; DB tests point CLAUDE_CYCLING_DB at a tmp_path and must never
-touch ~/.claude-cycling/coach.db).`
+touch ~/.claude-cycling/coach.db).
+Load discipline (the machine has had to be restarted under verification load): run at most one
+python/pytest process at a time; every ad-hoc probe finishes in seconds; never call
+confirm_targets/suggest_targets/get_week/get_form over more than a few weeks of real data — trace
+SQL on an empty scratch DB instead. The bare \`pytest\` on PATH lacks pytest-timeout; use
+.venv/bin/python -m pytest.`
 
 // ---- Phase 1: fable plans ----------------------------------------------
 phase('Plan')
