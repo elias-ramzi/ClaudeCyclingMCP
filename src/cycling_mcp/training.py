@@ -308,6 +308,12 @@ def _text(value: Any) -> str | None:
     return text or None
 
 
+#: Plausibility limits for a body weight. Outside these a value is far more
+#: likely to be the wrong unit or the wrong field than a real measurement. Lives
+#: here, with the other cycle-free shared vocabulary, because the coach layer
+#: (weight log, restore) and the nutrition layer (goal weights) both hold to it.
+WEIGHT_LIMITS_KG = (25.0, 300.0)
+
 #: The measured columns where a stored 0 or negative means "not measured" — the
 #: placeholder a payload writes for a channel it did not record. One list for
 #: the write-time fold (`garmin_import`) and the read-side guards (`coach`), so
@@ -344,12 +350,34 @@ def _positive(value: Any) -> float | None:
     reporting the one row as unmeasured. Booleans are excluded explicitly —
     `True > 0` is `True` in Python, and a stray boolean in a measured column
     is not a measurement either.
+
+    `inf` and `nan` are "this row does not say" too. `inf > 0`, so a restored
+    `1e400` used to pass and then reach `round()` in `format_duration_or`, which
+    takes every range containing the ride down, and it serialises as invalid
+    JSON. An `int` has no non-finite form (and `math.isfinite` on a 400-digit
+    one is an `OverflowError` of its own), so only a float is tested.
     """
-    return (
-        value
-        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
-        else None
-    )
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
+def finite_or_none(value: Any) -> Any:
+    """A raw column's value, unless it is a float with no finite value.
+
+    The raw-by-design columns (`distance_m`, `elevation_gain_m`, lap
+    `avg_cadence`, an event's `distance_km`/`elevation_m`) keep a stored 0,
+    a negative or text exactly as stored — unlike `_positive`, which reads
+    those as "not measured". Only `inf`/`nan` become None: they have no
+    meaning as a distance, and serialised they are `Infinity`/`NaN`, which is
+    not JSON, so one restored `1e400` would make every listing of the row
+    unparseable on the wire.
+    """
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
 
 
 def plural(count: int, noun: str) -> str:

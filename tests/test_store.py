@@ -381,19 +381,36 @@ def test_migration_5_statements_are_byte_identical():
     ]
 
 
-def test_migration_8_is_registered_and_current_version_follows():
-    assert store.MIGRATIONS[-1][0] == 8
-    assert store.CURRENT_SCHEMA_VERSION == 8
+def test_migration_9_is_registered_and_current_version_follows():
+    assert store.MIGRATIONS[-1][0] == 9
+    assert store.CURRENT_SCHEMA_VERSION == 9
 
 
-def test_migrations_stay_append_only_through_version_8():
+def test_migrations_stay_append_only_through_version_9():
     """Migrations are append-only: removing or renumbering one that has
     already run anywhere corrupts every database that already applied it.
     Pins the full registered sequence, not just the tail, so dropping an
     earlier entry (which can leave the tail and the version constant looking
     consistent) still fails."""
-    assert store.CURRENT_SCHEMA_VERSION == 8
-    assert [version for version, _ in store.MIGRATIONS] == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert store.CURRENT_SCHEMA_VERSION == 9
+    assert [version for version, _ in store.MIGRATIONS] == [1, 2, 3, 4, 5, 6, 7, 8, 9]
+
+
+def test_migration_9_statements_are_byte_identical():
+    """Migration 9 is append-only once it has run anywhere: this pins its exact
+    text, and that v7 and v8 are untouched."""
+    assert store.MIGRATIONS[8][1]() == [
+        "ALTER TABLE activities ADD COLUMN cleared_channels_json TEXT",
+        "UPDATE events SET pre_result_status = 'upcoming' "
+        "WHERE pre_result_status IS NULL AND status = 'completed' "
+        "AND (finish_time_s IS NOT NULL OR linked_activity_id IS NOT NULL "
+        "OR debrief IS NOT NULL) "
+        "AND event_date >= substr(created_at, 1, 10)",
+    ]
+    assert store.MIGRATIONS[7][1]() == ["ALTER TABLE events ADD COLUMN pre_result_status TEXT"]
+    assert store.MIGRATIONS[6][1]() == [
+        "ALTER TABLE planned_workouts ADD COLUMN pre_link_status TEXT"
+    ]
 
 
 def test_migration_8_adds_only_the_pre_result_status_column_and_7_is_untouched():
@@ -450,6 +467,73 @@ def test_a_v6_database_migrating_to_v7_gains_a_nullable_pre_link_status_column(d
         assert "pre_link_status" in columns
         row = conn.execute("SELECT * FROM planned_workouts").fetchone()
         assert row["pre_link_status"] is None
+
+
+def _build_v8(path):
+    """A database as it stands after the first eight migrations and nothing
+    else — the pinned starting point for the v8-to-v9 upgrade test below."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    store.schema_version(conn)
+    for version, statements in store.MIGRATIONS[:8]:
+        for statement in statements():
+            conn.execute(statement)
+        conn.execute(
+            "INSERT INTO schema_version (version, applied_at) VALUES (?, '2026-01-01T00:00:00Z')",
+            (version,),
+        )
+    conn.close()
+
+
+def _raw_v8_event(conn, name, event_date, status, *, finish_time_s=None, debrief=None, pre=None):
+    conn.execute(
+        "INSERT INTO events (athlete_id, name, event_date, status, finish_time_s, debrief, "
+        "pre_result_status, created_at, updated_at) VALUES (1, ?, ?, ?, ?, ?, ?, "
+        "'2026-05-01T10:00:00Z', '2026-05-01T10:00:00Z')",
+        (name, event_date, status, finish_time_s, debrief, pre),
+    )
+
+
+def test_a_v8_database_migrating_to_v9_backfills_only_result_completions(db):
+    _build_v8(db)
+    conn = sqlite3.connect(db, isolation_level=None)
+    _raw_v8_event(conn, "A", "2026-06-01", "completed", finish_time_s=14400)
+    _raw_v8_event(conn, "B", "2026-04-01", "completed", finish_time_s=14400)
+    _raw_v8_event(conn, "C", "2026-04-01", "completed")
+    _raw_v8_event(conn, "D", "2026-06-01", "abandoned", finish_time_s=14400)
+    _raw_v8_event(conn, "E", "2026-06-01", "completed", finish_time_s=14400, pre="upcoming")
+    _raw_v8_event(conn, "F", "2026-05-01", "completed", debrief="x")
+    _raw_v8_event(conn, "G", "2026-06-01", "upcoming")
+    _raw_v8_event(conn, "H", "2026-06-01", "completed", finish_time_s=0)
+    _raw_v8_event(conn, "I", "2026-04-30", "completed", finish_time_s=14400)
+    conn.execute(
+        "INSERT INTO activities (athlete_id, garmin_activity_id, local_date, imported_at) "
+        "VALUES (1, 'g1', '2026-05-01', '2026-05-01T10:00:00Z')"
+    )
+    conn.close()
+
+    with store.open_db() as conn:
+        assert store.schema_version(conn) == 9
+        recorded = {
+            row["name"]: row["pre_result_status"]
+            for row in conn.execute("SELECT name, pre_result_status FROM events")
+        }
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(activities)")}
+        assert "cleared_channels_json" in columns
+        activity = conn.execute("SELECT * FROM activities").fetchone()
+        assert activity["cleared_channels_json"] is None
+    assert recorded == {
+        "A": "upcoming",  # completed, result, date not yet past at creation
+        "B": None,  # dated before it was created: hand or default, not revertible
+        "C": None,  # no result at all
+        "D": None,  # abandoned is not a completion
+        "E": "upcoming",  # already recorded stays
+        "F": "upcoming",  # event_date == created date is inside the boundary
+        "G": None,  # upcoming
+        "H": "upcoming",  # a legacy zero counts, matching the retraction gate
+        "I": None,  # one day before the created date: just outside
+    }
 
 
 def test_an_unreachable_location_is_refused_with_the_path_and_the_env_var(tmp_path, monkeypatch):

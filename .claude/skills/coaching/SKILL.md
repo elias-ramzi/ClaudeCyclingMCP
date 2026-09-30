@@ -91,7 +91,9 @@ Fetch recent activities from the Garmin MCP (`get_activities`, covering at
 least the last week — overlap is free) and pass the result **straight** to
 `import_activities`. Do not retype the numbers into a tidier shape: a mistyped
 average power is a training load that is wrong and looks entirely reasonable.
-The tool is idempotent, so re-importing the same window costs nothing.
+The tool is idempotent, so re-importing the same window costs nothing. A measured channel you
+cleared with `annotate_activity` stays cleared through a re-import of the same value; only a
+different positive value from Garmin replaces it.
 
 For any session you plan to analyse block by block, also fetch
 `get_activity_splits` for that ride and pass it to `import_activity_laps`.

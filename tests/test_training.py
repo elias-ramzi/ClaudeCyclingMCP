@@ -211,6 +211,22 @@ def test_positive_just_outside_the_non_number_guard_is_a_real_measurement():
     assert _positive(0.5) == 0.5
 
 
+def test_positive_treats_a_non_finite_number_as_no_measurement():
+    """`inf > 0`, so a restored `1e400` used to pass and reach `round()` in
+    `format_duration_or`, taking every range that contains the ride down."""
+    assert _positive(float("inf")) is None
+    assert _positive(float("-inf")) is None
+    assert _positive(float("nan")) is None
+
+
+def test_positive_just_inside_the_finiteness_guard_is_a_real_measurement():
+    assert _positive(1e308) == 1e308
+    assert _positive(1) == 1
+    # An int has no non-finite form, and `math.isfinite` on a 400-digit int is an
+    # OverflowError of its own: the guard must not be applied to it.
+    assert _positive(10**400) == 10**400
+
+
 # --------------------------------------------------------------------------
 # form
 # --------------------------------------------------------------------------
@@ -543,3 +559,34 @@ def test_real_number_accepts_a_large_finite_value_and_a_negative_one():
     business, not this function's."""
     assert real_number("1e308", "x") == 1e308
     assert real_number(-1.5, "x") == -1.5
+
+
+def test_claude_md_lists_every_training_helper_the_other_modules_import():
+    """CLAUDE.md promises "a new one of these belongs here": a helper that two of the
+    consuming modules import from `training.py` is shared vocabulary, and the module table
+    is where a contributor looks to find out it exists before defining a second copy."""
+    import ast
+    from collections import defaultdict
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    importers: dict[str, set[str]] = defaultdict(set)
+    for module in ("coach", "nutrition", "garmin_import"):
+        tree = ast.parse((root / "src" / "cycling_mcp" / f"{module}.py").read_text("utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module == "training":
+                for alias in node.names:
+                    importers[alias.name].add(module)  # the original name, not the `as` alias
+    shared = {name for name, modules in importers.items() if len(modules) >= 2}
+    # Guards the parse itself: these are shared today, so an empty set is a broken test.
+    assert {"row_id", "PLACEHOLDER_ZERO_FIELDS", "WEIGHT_LIMITS_KG", "_positive"} <= shared
+
+    rows = [
+        line
+        for line in (root / "CLAUDE.md").read_text("utf-8").splitlines()
+        if line.startswith("| `training.py` |")
+    ]
+    assert len(rows) == 1
+    missing = sorted(name for name in shared if f"`{name}`" not in rows[0])
+    assert not missing, f"CLAUDE.md's training.py row does not name: {missing}"
+    assert "`format_duration_or`" in rows[0]  # the coach-only exception the row spells out

@@ -24,6 +24,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Schema v9**: two statements. `activities.cleared_channels_json` (nullable; the durable clear's
+  record, `{channel: value_that_was_cleared}` — bookkeeping, in no response), and a backfill of
+  `events.pre_result_status = 'upcoming'` on a v8 row that is `completed`, holds a finish time, a
+  ride or a debrief, has no
+  record yet and is dated on or after the day it was created (`substr(created_at, 1, 10)`). On v8
+  NULL could not tell "a result completed it" from "completed by hand": an event not yet past when
+  created could only be completed by a result or by hand (`add_event`'s default needs a past
+  date), and reverting a hand completion on retraction is the safer error than listing a finished
+  race as completed with no result. `IS NOT NULL`, not `> 0`, mirrors the retraction gate, so a
+  legacy `finish_time_s = 0` is retractable and revertible consistently. Rewritten deliberately:
+  `test_migration_8_is_registered_and_current_version_follows` is now
+  `test_migration_9_is_registered_and_current_version_follows`, and
+  `test_migrations_stay_append_only_through_version_8` is now
+  `test_migrations_stay_append_only_through_version_9` (asserting `[1..9]`).
 - **Schema v8**: `events.pre_result_status` records the status `record_race_result` auto-completed an
   event FROM, so a full retraction reverts only a completion a result produced — see Fixed, below.
 - **Schema v7**: `planned_workouts.pre_link_status` records the status `link_activity` auto-completed
@@ -74,6 +88,147 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The last two write tools that committed and then reported a refusal now build their response
+  inside the transaction.** `update_ingredient` projected the row through `_ingredient_out` (which
+  parses `aliases_json`) after the UPDATE had committed, so a corrupt alias list returned `ok:false`
+  for an edit the database already held; `import_activity_laps` summed, rounded and worded the
+  `duration_check` after its DELETE/INSERTs had committed, so a failure there reported a refusal for
+  laps already stored (or, under `replace`, already lost). Both now roll the write back with the
+  refusal, like `update_event` and `link_activity`. The review's `inf` ride duration no longer
+  raises at all (`_positive` is finite-only) and reads "carries no usable duration"; the structural
+  test breaks the `duration_check` text instead.
+- **A subnormal goal rate no longer stores a goal whose `weeks_at_rate` is `Infinity`.**
+  `RATE_KG_PER_WEEK_LIMITS` admitted `-5e-324`, and with a weigh-in on file `set_goal` committed and
+  returned `round(abs(gap / rate), 1)` as invalid JSON. `set_goal` now refuses a non-zero rate below
+  `MIN_RATE_KG_PER_WEEK` (0.01 kg/week) naming `rate_kg_per_week`, before anything is written; zero
+  still means "no rate" and emits no `weeks_at_rate`. A legacy row restored with a subnormal rate
+  still restores (the restore limits are untouched) and no read surface divides by it.
+- **CLAUDE.md's list of shared `training.py` helpers was incomplete.** It omitted `row_id`,
+  `PLACEHOLDER_ZERO_FIELDS` and `WEIGHT_LIMITS_KG` and named only two consumers.
+  `test_claude_md_lists_every_training_helper_the_other_modules_import` now parses the imports and
+  fails when a helper shared by two modules is missing from the row. The changelog sentence about
+  the `pre_link_status` sites (below, "A push written after a link") no longer claims three sites
+  became one: two unlink-path sites merged, and a hand `status` write still nulls the record at its
+  own.
+- **`_active_goal` had no production caller.** It survived only as the test oracle and the home of
+  the handover-day docstring. The docstring now lives on `_RangeHistory.goal` (the one production
+  resolver), the function is gone, and the parity test compares against the same SQL as a local
+  `_active_goal_oracle` helper, so the comparison is still against an independent implementation.
+- **A retraction no longer keeps `completed` over an event a result did complete, and never says
+  "no result completed it" when it cannot know.** `record_race_result` recorded the revert point
+  only on the auto-complete branch, so `finish_time="4:00:00", status="completed"` — an explicit
+  status beside a result, the same completion — nulled it, and the full retraction left the race
+  `completed`, dropped it from `next_a_event`, and said no result had completed it. A result now
+  records the point when it completes an `upcoming` event, whether or not it spells `completed`
+  out; a status with no result, or one other than `completed`, is still the caller's word and
+  consumes the record; an explicit `completed` beside a result on an already-completed event
+  leaves it alone. `status_kept_note` now says there is "no recorded pre-result status to revert
+  to" rather than asserting a cause. v8 rows are handled by migration 9's backfill (see Changed).
+  Rewritten deliberately: `test_a_retraction_keeps_a_completion_given_explicitly_to_record_race_result`
+  pinned the old behaviour and is now
+  `test_an_explicit_completed_beside_a_result_still_records_the_revert_point`; the hand-write case
+  it stood for is `test_a_status_only_call_is_a_hand_write_even_on_record_race_result`.
+- **`finish_time` is the one name for the value and the clear.** `record_race_result(id,
+  clear=["finish_time_s"])` reported `updated_fields ["finish_time"]` beside `cleared_fields
+  ["finish_time_s"]`, and `clear=["finish_time"]` was refused because the clearable set named the
+  storage column — the response named something the caller could not pass back. The clearable set
+  is now `debrief`, `finish_time`, `linked_activity_id`; `finish_time_s` is folded to
+  `finish_time` as an alias (both spellings together report it once), and the both-given and
+  unknown-name refusals speak `finish_time`. Rewritten deliberately: every retraction test that
+  asserted `cleared_fields` with `finish_time_s` (`test_a_whole_race_result_can_be_retracted`,
+  `test_clearing_a_finish_time_does_not_complete_an_upcoming_race`,
+  `test_a_result_that_auto_completed_an_upcoming_event_is_fully_undone_by_retraction`,
+  `_case_record_race_result` and the legacy-zero pair) now asserts `finish_time`; the last also
+  asserts `updated_fields` by content instead of by absence.
+- **Restoring a pre-v9 export now gets migration 9's backfill too.** `import_data` runs after
+  `open_db()` has already migrated, so an export from the old install arrived with every v7-era
+  result-completed event's `pre_result_status` NULL and nothing ever backfilled it: the same data
+  migrated in place would revert on retraction, the restored copy kept `completed` and dropped the
+  race from `next_a_event`. The backfill statement is now the module constant
+  `store.PRE_RESULT_BACKFILL_SQL` (text unchanged, so the byte-identical pin holds) and the restore
+  runs it after the insert when the export's `schema_version` is below 9 or absent. A v9 export's
+  NULLs are already meaningful (hand or past-date-default completions) and are left exactly as
+  exported. Migration 9's docstring now also names its approximation: `add_event` compares against
+  the local date and `created_at` is UTC, so west of UTC a race added on race day after UTC
+  midnight is not backfilled and east of UTC a past-date default created in the first hour or two
+  after local midnight is; the SQL stays because widening it by a day would misattribute every
+  "yesterday's race" default.
+- **A meal saved by portions no longer makes the author's own backup unrestorable.**
+  `meal_items.grams` was held to `GRAMS_LIMITS` (0-5000) on restore, but `save_meal` by portions
+  stores `count x default_portion_g` with no cap (2 x 3000 g is a real batch-cook meal), so
+  export -> `import_data(force=True, expected_digest=...)` was refused with "outside 0-5000" and
+  re-exporting could not fix it. It now takes a floor of 0, like `food_log.grams` — and a stored 0
+  restores, though `save_meal` refuses one. No cap was added to `_quantity`: rows already stored
+  would not be helped, and the meal is legitimate. Rewritten deliberately: the refusal pin
+  `("meal_items", "grams", 5000.5, "outside")` in
+  `test_a_restore_refuses_a_corrupt_numeric_cell_by_name` is now `("meal_items", "grams", -1, "at
+  least 0")`, and `test_a_restore_takes_a_value_just_inside_every_guard` gained `6000.0` and `0`.
+- **A restored non-finite or text measurement no longer takes every range containing the ride
+  down.** `training._positive` returned `inf` (`inf > 0`), and `activities`/`activity_laps` were
+  not validated on restore, so `duration_s = 1e400` in a hand-edited export made `list_activities`
+  emit `Infinity` (invalid JSON), `compute_load` and `get_week` refuse with "cannot convert float
+  infinity to integer" from `format_duration_or`, and `day_summary` report an `Infinity`-second
+  `big_session` on a day nobody rode. `_positive` now reads `inf`/`nan` as "this row does not say"
+  (all 32 callers already treat `None` that way), and the restore checks every measured column of
+  `activities` and `activity_laps` for type and finiteness — no range and `real` even for the
+  heart rates, so a legacy zero, negative or fractional value still restores and reads as absent.
+  `_event_out`'s `math.isfinite` term became redundant and was removed. Rewritten deliberately:
+  `test_a_text_value_restored_into_a_measured_column_lists_as_none_not_a_crash` restored text
+  through `import_data`, which is now refused, so it is
+  `test_a_text_value_stored_in_a_measured_column_lists_as_none_not_a_crash` and writes the cell
+  directly.
+- **A non-finite value in a raw-by-design column no longer reaches the wire as `Infinity`.** Activity
+  `distance_m`/`elevation_gain_m`, lap `distance_m`/`elevation_gain_m`/`avg_cadence` and an event's
+  `distance_km`/`elevation_m`/`finish_time_s` are reported as stored — a 0 or a negative is kept —
+  so `_positive` never touched them, and a row an older build had restored with `1e400` there still
+  serialised `list_activities`, `compliance_report` and `list_events` as invalid JSON. They now read
+  through `training.finite_or_none`, which turns only `inf`/`nan` into None. Rewritten
+  deliberately: `test_a_non_finite_or_sub_second_finish_time_is_reported_raw_and_never_rendered`
+  pinned a raw `inf` in the response; it now expects None. A database that already holds such a
+  value still exports a backup the restore refuses by cell — deliberately: no tool can store one
+  (the Garmin import refuses a non-finite number), and the refusal names the cell and the remedy.
+- **A digit-text `finish_time_s` restores exactly.** The restore's duration parse went through
+  `float()`, so `"9223372036854775807"` — SQLite's own largest integer — was refused as
+  `9223372036854775808`, a number the cell never held. Plain digits are now read as an exact
+  integer first, and only an `H:MM:SS` value goes through the duration parse.
+- **`import_data` validates NOT NULL cells, foreign keys, unique keys and table shape, and every
+  refusal is a `CoachError` naming its cell.** A null `ingredients.name`, a lap pointing at a
+  missing activity or a duplicate ingredient `name_key` passed validation, ran the delete sweep,
+  and rolled back on `sqlite3.IntegrityError` — reported as "the coaching database could not be
+  used", blaming a database that was fine. Separately, `tables.food_log = null` (or `0`, `""`,
+  `{}`) was read as an empty table and a forced restore wiped it. `_validate_restore` now refuses a
+  present non-list table, every null or absent NOT NULL cell without a schema default
+  (`_RESTORE_REQUIRED_COLUMNS`, pinned against the migrations by
+  `test_restore_required_columns_match_the_schema`, which also pins the foreign-key and unique-key
+  maps, so a new migration cannot leave them short), every foreign key against the ids in the
+  payload and every unique key, all before the database is opened. An absent table key is still an
+  older export and restores as empty. A list or an object in any cell (`ingredients[0].name =
+  ["Skyr"]`, `activities[0].raw_json = {"a": 1}`) is refused by cell as "not text, a number or
+  null": SQLite cannot bind one, and it used to surface as `sqlite3.ProgrammingError`, again
+  "the coaching database could not be used"; a numeric column keeps its own "must be a number"
+  message, and an empty string or a number in a text cell still restores. The primary key is
+  required of every row, and `athlete_id` is checked where it is half of a unique key so `"1"` and
+  `1` compare as SQLite will. The
+  `IntegrityError` handler in `_coach` stays as a backstop; the `import_data` docstring and tool
+  description now say exactly what is validated. Rows are copied only where a cell is rewritten,
+  and the insert loop's unreachable `if not usable: continue` is gone, so `counts` are exact.
+- **The restore holds events and daily targets to what the write tools enforce, and says how to
+  get out of a refusal.** `events.distance_km`/`elevation_m` restored `"148 km"` and `-2412`, which
+  `add_event`/`update_event` refuse. `daily_targets` had only a floor of 0 while `confirm_targets`
+  enforces kcal 500-12000, protein 0-500 and fibre 0-200; those literals are now
+  `nutrition.TARGET_KCAL_LIMITS`, `TARGET_PROTEIN_G_LIMITS` and `TARGET_FIBER_G_LIMITS`, shared by
+  both (the per-athlete BMR floor stays a runtime check and is not applied on restore), and
+  `set_goal`'s duplicate `(25.0, 300.0)` literals are `WEIGHT_LIMITS_KG`, moved from `coach.py` to
+  `training.py` (still resolvable as `coach.WEIGHT_LIMITS_KG`; CLAUDE.md's shared-helper list
+  names it). A text `finish_time_s` such as `"1:02:03"`, which the read side tolerates,
+  is normalised to seconds instead of blocking the whole restore (a fractional second or
+  non-duration is refused by cell). Every refusal now ends with one sentence naming both remedies —
+  fix the cell at the source and re-export, or edit it and omit `expected_digest`, since an edit
+  changes the digest. Rewritten deliberately: the refusal pin `("events", "finish_time_s",
+  "1:02:03", "must be a number")` became a restore that succeeds
+  (`test_a_text_finish_time_restores_as_the_seconds_it_names`), `("daily_targets", "fiber_g", -1,
+  "at least 0")` became `"outside"`, and the just-inside pin `("daily_targets", "kcal", 0)` was
+  removed (0 is below the floor).
 - **A non-ASCII digit no longer resolves, or crashes, an ingredient or meal reference.**
   `str.isdigit` is Unicode-wide and `int()` reads Arabic-Indic digits, so `"²"` raised a bare
   `ValueError` that took the whole `log_food` batch down with a message naming neither entry nor
@@ -105,12 +260,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (target and milestone weight, rate), `ingredients`, `meal_items.grams`, `food_log` and
   `daily_targets` (table in `_RESTORE_NUMERIC_COLUMNS`) on the payload alone, before the database
   is opened, and refuses the first bad cell as `tables.<table>[<i>].<column>` — so "nothing was
-  deleted" is structural. Ranges are the ones the write tools enforce; the food log and daily
-  targets take a floor of 0 only, because no single ceiling fits both an estimate and a
-  5000 g ingredient log. A NOT NULL column that is null or absent is refused by name too, rather
-  than failing inside the transaction after the delete sweep. The checked number is what gets
-  inserted: `float()` and `int()` accept full-width digits and underscores that SQLite's column
-  affinity leaves as TEXT, so binding the raw cell stored text that then raised a bare `TypeError`
+  deleted" is structural. Ranges are the ones the write tools enforce; the food log and meal
+  items take a floor of 0 only, because no single ceiling fits both an estimate and a 5000 g
+  ingredient log, and a meal saved by portions is multiplied past `GRAMS_LIMITS` by
+  `nutrition._quantity` with no cap (daily targets began as a floor-only column too, and were
+  moved to `confirm_targets`' own ranges later — see "The restore holds events and daily targets
+  to what the write tools enforce", above). A NOT NULL column that is null or absent is refused by
+  name too, rather than failing inside the transaction after the delete sweep. The checked number
+  is what gets inserted: `float()` and `int()` accept full-width digits and underscores that
+  SQLite's column affinity leaves as TEXT, so binding the raw cell stored text that then raised a
+  bare `TypeError`
   on every read. The row-shape checks moved up out of the transaction with it. Deliberately
   lenient: `events.finish_time_s` is checked for type and finiteness, and bounded only by SQLite's
   signed 64-bit range (past it the driver raises without naming a cell), because every pre-0.3.0
@@ -153,7 +312,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the new `status_kept_note`. The column is bookkeeping, stripped from every read surface and from
   `updated_fields`. `updated_fields` on both event tools is now in the caller's vocabulary
   (`record_race_result(finish_time="4:00:00")` reported `finish_time_s`); `clear=["finish_time_s"]`
-  still says `finish_time_s` in `cleared_fields`, the clear vocabulary. Rewritten deliberately:
+  said `finish_time_s` in `cleared_fields`, the clear vocabulary (superseded: the clear vocabulary
+  is now `finish_time`, see "`finish_time` is the one name for the value and the clear", above).
+  Rewritten deliberately:
   `test_clearing_a_legacy_zero_finish_time_reverts_status` is now
   `test_clearing_a_legacy_zero_finish_time_keeps_completed_when_no_result_completed_it`, and
   `test_clearing_every_field_off_the_same_legacy_zero_row_does_revert` is now
@@ -183,8 +344,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   way `link_activity` set it — telling the athlete a session on the head unit was unsent and
   inviting a duplicate push. A `pushed_to` written while a `planned` record stands now upgrades it
   to `pushed`; a `pushed_to` that predates the link, or an explicit `status`, changes nothing. The
-  kept-note wording now says what is true (no recorded pre-link status), the three sites that nulled
-  the record are one, and the schema-v7 docstring, the `update_planned_workout` docstring and the
+  kept-note wording now says what is true (no recorded pre-link status), the two unlink-path sites
+  that nulled the record are one (a hand `status` write still nulls it at its own site, on purpose),
+  and the schema-v7 docstring, the `update_planned_workout` docstring and the
   tool description describe NULL exactly: a `status` given in the same call is simply applied, with
   no note.
 - **A zero-calorie re-sync no longer erases a measured figure, and a bogus measurement can be
@@ -197,12 +359,32 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   "carries no calorie figure" note — that field is now read through `_positive` as well. Because
   the null-preserving merge and the fold together mean a spurious stored measurement can only be
   replaced by a later positive payload, `annotate_activity`'s `clear` now also erases
-  `normalized_power`, `avg_power`, `max_power`, `avg_hr` and `max_hr`; it holds until the platform
-  next sends a positive value for that channel. `calories` is not clearable. Rewritten
+  `normalized_power`, `avg_power`, `max_power`, `avg_hr`, `max_hr` and `calories`; the clear is
+  durable (see the next bullet). Rewritten
   deliberately: `test_a_zero_calories_re_sync_is_the_one_field_that_still_changes` is now
   `test_a_zero_calories_re_sync_keeps_the_measured_figure`, and
   `test_a_zero_distance_elevation_and_calories_stay_raw` (test_garmin_import.py) is now
   `test_a_zero_distance_and_elevation_stay_raw_but_zero_calories_fold`.
+- **A cleared measured channel stays cleared through a re-sync of the same value, and the tool
+  description no longer says something false.** `annotate_activity` claimed "an import never lowers
+  a stored measurement"; it does for a 0 or null, but any positive value overwrites (NP 198
+  re-imported with `normPower: 150` becomes 150). Worse, `clear=["normalized_power"]` lasted only
+  until the next sync: Garmin keeps the bogus figure and the coaching skill re-imports the last week
+  every session, so re-importing the identical payload brought NP back with
+  `changed_fields: ["normalized_power"]`. The clear now records the value it removed in
+  `activities.cleared_channels_json` (`{channel: value}`, nothing recorded when the channel was
+  already NULL). `import_activities` treats an incoming positive value equal to the recorded one as
+  absent (the ride is `unchanged`); a different positive value replaces it as usual and drops the
+  record. The response says so (`cleared_measurements`, `durable_clear_note`); the column is in no
+  response, `updated_fields` or `changed_fields`. An unreadable cell is tolerated as "no record" and
+  named (`cleared_channels_note`, `unreadable_cleared_records`) rather than refusing a weekly sync.
+  `calories` is now clearable too: it is import-only like NP, and with the placeholder fold a
+  spurious 4000 kcal could never be removed (a 0 re-sync is ignored) while feeding
+  `measured_exercise_kcal` and `week_summary`. The description, docstring, `docs/tools.md`,
+  `docs/coaching.md` and the coaching skill state the true rule. Rewritten deliberately:
+  `test_annotate_activity_refuses_to_clear_a_field_it_does_not_own` no longer parametrises over
+  `calories` (now `duration_s, local_date`), and
+  `test_annotate_activity_clears_each_measured_channel` gained `calories`.
 - **`flags_json` is no longer parsed, merged or diffed.** Flags are derived from the row on every
   read (`row_flags`); the column is retained for append-only migrations but nothing writes or reads
   it. A malformed `flags_json` cell (a hand-edited restore) used to make `list_activities` and

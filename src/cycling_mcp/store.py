@@ -540,6 +540,62 @@ def _migrate_8_pre_result_status() -> list[str]:
     return ["ALTER TABLE events ADD COLUMN pre_result_status TEXT"]
 
 
+# Migration 9's backfill, kept as a constant because `coach.import_data` applies the very same
+# statement to a restored pre-v9 export: those rows arrive verbatim after `open_db()` has already
+# migrated, so the migration never sees them.
+PRE_RESULT_BACKFILL_SQL = (
+    "UPDATE events SET pre_result_status = 'upcoming' "
+    "WHERE pre_result_status IS NULL AND status = 'completed' "
+    "AND (finish_time_s IS NOT NULL OR linked_activity_id IS NOT NULL "
+    "OR debrief IS NOT NULL) "
+    "AND event_date >= substr(created_at, 1, 10)"
+)
+
+
+def _migrate_9_pre_result_backfill_and_cleared_channels() -> list[str]:
+    """Two independent statements: a backfill of `events.pre_result_status`
+    for rows a v8 database already holds, and the `activities` column the
+    durable clear will use.
+
+    **The backfill.** Migration 8 could only record what `record_race_result`
+    did from then on; every result-completed event that predates it reads NULL,
+    and NULL cannot tell "a result completed it" from "completed by hand" or
+    "completed by `add_event`'s past-date default". A retraction then kept
+    `completed` over an event whose only result had just been erased, and the
+    race dropped out of `next_a_event`. An event whose date was not yet past
+    when the row was created could only have been completed by a result or by
+    hand — `add_event`'s default needs `event_date < today` — so a `completed`
+    row with a result on it and `event_date >= substr(created_at, 1, 10)`
+    (`created_at` is an ISO-8601 UTC stamp, so its first ten characters are its
+    date) is recorded as having come from `upcoming`. Reverting a hand
+    completion on retraction is the safer error: the other one lists a finished
+    race as completed with no result behind it and hides it from the plan.
+    The attribution is approximate, not exact: `add_event` compares against
+    `date.today()` (local time) while `created_at` is a UTC date. West of UTC, a
+    race added on race day after UTC midnight has an `event_date` one day before
+    the created date and is not backfilled; east of UTC, a past-date default
+    created between local midnight and UTC midnight (the first hour or two after
+    midnight in Paris) is backfilled. Widening the comparison by a day would
+    misattribute every "yesterday's race" default, so the SQL stays as it is.
+    A row dated before it was created, or with no result, stays NULL — that
+    shape is the past-date default or a hand write, neither revertible.
+    `IS NOT NULL` rather than `> 0` on purpose: it mirrors the retraction gate
+    (`event.get(field) is not None`), so a legacy `finish_time_s = 0` is
+    retractable and revertible consistently.
+
+    NULL therefore means: no recorded status to revert to — completed by the
+    default or by hand, a status written since, a retraction already consumed
+    the record, or a row this backfill could not attribute to a result.
+
+    **The column.** `activities.cleared_channels_json`, nullable: a JSON object
+    `{channel: value_that_was_cleared}`. The durable clear's record: written by
+    `coach.annotate_activity` when it clears a measured channel, read and retired
+    by `coach.import_activities`. In no response, `updated_fields` or
+    `changed_fields`.
+    """
+    return ["ALTER TABLE activities ADD COLUMN cleared_channels_json TEXT", PRE_RESULT_BACKFILL_SQL]
+
+
 MIGRATIONS: list[tuple[int, Callable[[], list[str]]]] = [
     (1, _migrate_1_training_log),
     (2, _migrate_2_plan_and_debrief),
@@ -549,6 +605,7 @@ MIGRATIONS: list[tuple[int, Callable[[], list[str]]]] = [
     (6, _migrate_6_food_log_sequence),
     (7, _migrate_7_pre_link_status),
     (8, _migrate_8_pre_result_status),
+    (9, _migrate_9_pre_result_backfill_and_cleared_channels),
 ]
 
 CURRENT_SCHEMA_VERSION = MIGRATIONS[-1][0]

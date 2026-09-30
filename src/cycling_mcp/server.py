@@ -1273,17 +1273,22 @@ def record_race_result(
     An empty `debrief` is not an erase instruction. Blank text never overwrites
     what is stored — pass the corrected text instead — and the response names
     any field that was ignored for that reason. Erasing is explicit:
-    `clear=["debrief", "finish_time_s", "linked_activity_id"]` are the three
-    parts of a result, and retracting one filed against the wrong race means
+    `clear=["debrief", "finish_time", "linked_activity_id"]` are the three
+    parts of a result (`finish_time_s`, the storage column, is still accepted
+    as an alias), and retracting one filed against the wrong race means
     all three — a cleared debrief alone leaves a finish time on the
     again-upcoming event and a ride get_week still reads as that race's.
     Clearing is not a result, so it never completes an upcoming event. A full
     retraction of all three reverts `status` back to `upcoming` on its own —
     named in `status_reverted_note` — but only when a result completed the
     event and nothing has written its status since, and never when `status` is
-    given explicitly in the same call. An event completed by add_event's
-    past-date default, by a hand status write, or before that was recorded
-    keeps `completed`, and the response says so in `status_kept_note`.
+    given explicitly in the same call. A result that arrives beside an
+    explicit `completed` is the same completion and is still revertible; a
+    status written with no result, or a status other than `completed`, is the
+    caller's word and is not. An event completed by add_event's past-date
+    default, by a hand status write, or before that was recorded (and that the
+    schema-v9 backfill could not attribute to a result) keeps `completed`, and
+    the response says so in `status_kept_note`.
 
     `finish_time` takes "4:32:10" or a number of seconds, and must be
     positive: zero or negative is refused rather than stored as a race that
@@ -1411,10 +1416,13 @@ def annotate_activity(
     the stored one alone and is named in the response. Pass the replacement
     text to change it, or `clear=["note"]` to empty one stored against the
     wrong ride. `clear` also takes `rpe` and the measured channels
-    `normalized_power`, `avg_power`, `max_power`, `avg_hr`, `max_hr`: an import
-    never lowers a stored measurement, so a bogus NP from a bad sensor read can
-    only be corrected by clearing it (load then falls back to average power) —
-    and it stays cleared only until Garmin next sends a positive value for it.
+    `normalized_power`, `avg_power`, `max_power`, `avg_hr`, `max_hr`,
+    `calories`: a zero or null in a re-sync never lowers a stored measurement,
+    so a bogus NP from a bad sensor read (or a spurious 4000 kcal) can only be
+    corrected by clearing it (load then falls back to average power; the day's
+    measured exercise calories become unknown). The clear is remembered: a
+    re-sync carrying the same value is ignored, and only a different positive
+    value replaces it.
     """
     return _coach(
         coach.annotate_activity,
@@ -1775,14 +1783,26 @@ def import_data(data: dict, force: bool = False, expected_digest: str | None = N
     which matters more here than anywhere else in this server, because after an
     overwrite there is nothing left to compare against.
 
+    An export from before schema v9 (or with no schema_version) gets the same
+    completed-event revert-record backfill an in-place upgrade applies; a v9
+    export's nulls are kept as exported.
+
     Export from a newer schema than this build knows is refused outright. So is
-    a payload with a corrupt numeric cell — text where a number belongs, or a
-    figure outside the range the write tools enforce — by table, row and column,
-    before anything is deleted. Validated: the athlete's height and birth year,
-    FTP, weight and heart-rate histories, event finish times, nutrition goals,
-    ingredients, meal items, the food log and daily targets. A null or missing
-    NOT NULL cell is refused the same way. Every refusal comes back as
-    `ok: false`.
+    a payload that could not have come from export_data and the write tools, by
+    table, row and column, before anything is deleted: a table that is present
+    but not a list; a null or missing NOT NULL cell (unless the schema gives it a
+    default); a list or an object in any cell; text, a boolean or a non-finite
+    number where a number belongs; a figure outside the range the write tools
+    enforce (FTP, weight, heart rate, height, birth year, an event's distance and
+    elevation, ingredient figures, a goal's weights and rate, a daily target's kcal, protein and fibre); a
+    foreign key that points at an id not in the payload; a duplicate unique key.
+    The food log, a meal's grams and the measured columns of activities and laps
+    take type and finiteness (and a floor of 0 for the first two), not a range,
+    because rows the tools stored can exceed any ceiling. A text finish time
+    such as "1:02:03" is read as the seconds it names. Every refusal ends by
+    naming both remedies — fix it at the source and re-export, or edit the cell
+    and omit expected_digest, since an edit changes the digest — and comes back
+    as `ok: false`.
     """
     return _coach(coach.import_data, data=data, force=force, expected_digest=expected_digest)
 

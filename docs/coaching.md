@@ -375,9 +375,9 @@ reports them in `cleared_fields`:
 |---|---|
 | `update_profile` | `display_name`, `availability`, `equipment`, `constraints` |
 | `update_event` | `note` |
-| `annotate_activity` | `feel`, `note`, `rpe`, `normalized_power`, `avg_power`, `max_power`, `avg_hr`, `max_hr` |
+| `annotate_activity` | `feel`, `note`, `rpe`, `normalized_power`, `avg_power`, `max_power`, `avg_hr`, `max_hr`, `calories` (a measured channel stays cleared through a re-sync of the same value; only a different positive value replaces it) |
 | `update_planned_workout` | `note`, `linked_activity_id` |
-| `record_race_result` | `debrief`, `finish_time_s`, `linked_activity_id` |
+| `record_race_result` | `debrief`, `finish_time`, `linked_activity_id` (`finish_time_s` is still accepted as an alias) |
 
 `update_profile(clear=["constraints"])` is the case it was built for: "leave it alone" is the wrong
 answer when a note has stopped being true, and a healed collarbone still sitting in `constraints`
@@ -429,6 +429,7 @@ next migration.
 | 6 | `food_log`'s `sqlite_sequence` high-water mark, so a deleted tail id is never handed out again |
 | 7 | `pre_link_status` on `planned_workouts` — the status `link_activity` auto-completed a session from, so unlinking can revert to it |
 | 8 | `pre_result_status` on `events` — the status `record_race_result` auto-completed an event from, so a full retraction reverts only a completion a result produced |
+| 9 | `cleared_channels_json` on `activities` (the durable clear's record, `{channel: value_that_was_cleared}`, written by `annotate_activity` and retired by `import_activities`), and a backfill of `events.pre_result_status = 'upcoming'` for a v8 row a result completed: `completed`, holding a result, dated on or after the day it was created; `import_data` applies the same backfill to an export older than v9 |
 
 Every table carries an `athlete_id`, defaulting to `1`. One athlete is the whole use case today; the
 column exists so adding a second is a schema no-op rather than a rewrite.

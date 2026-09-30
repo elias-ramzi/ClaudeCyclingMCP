@@ -37,6 +37,9 @@ from .nutrition import (
     PACKAGE_PRICE_LIMITS,
     PACKAGE_WEIGHT_G_LIMITS,
     RATE_KG_PER_WEEK_LIMITS,
+    TARGET_FIBER_G_LIMITS,
+    TARGET_KCAL_LIMITS,
+    TARGET_PROTEIN_G_LIMITS,
 )
 from .spec import (
     FTP_PLAUSIBLE_W,
@@ -47,7 +50,13 @@ from .spec import (
     parse_duration,
 )
 from .spec import validate_spec as _validate_spec
-from .store import CURRENT_SCHEMA_VERSION, DEFAULT_ATHLETE_ID, now_utc, open_db
+from .store import (
+    CURRENT_SCHEMA_VERSION,
+    DEFAULT_ATHLETE_ID,
+    PRE_RESULT_BACKFILL_SQL,
+    now_utc,
+    open_db,
+)
 from .training import (
     BLOCK_CLASSES,
     DEVIATING_DURATION_VERDICTS,
@@ -55,12 +64,14 @@ from .training import (
     LTHR_FROM_MAX_HR,
     PLACEHOLDER_ZERO_FIELDS,
     TWENTY_MINUTE_FACTOR,
+    WEIGHT_LIMITS_KG,
     Load,
     _positive,
     caller_fields,
     classify_block,
     compare_block,
     compute_activity_load,
+    finite_or_none,
     form_series,
     format_duration_or,
     hr_zones,
@@ -136,12 +147,22 @@ CLEARABLE_EVENT_FIELDS = ("note",)
 #: filed against the wrong race means retracting all three. Clearing the
 #: debrief alone left a finish time on an again-upcoming event and a ride still
 #: read as that race's.
-CLEARABLE_RESULT_FIELDS = ("debrief", "finish_time_s", "linked_activity_id")
-#: Prose for `status_reverted_note` — named after the column that actually held
+#:
+#: Named in the caller's vocabulary — `finish_time`, the parameter that sets it —
+#: not the storage column, so a name the response reports is one the caller can
+#: hand straight back to `clear`. `finish_time_s` is still accepted as an alias
+#: (see `_RESULT_CLEAR_ALIASES`).
+CLEARABLE_RESULT_FIELDS = ("debrief", "finish_time", "linked_activity_id")
+#: Caller name -> storage column, for the clearable names that differ.
+_RESULT_CLEAR_COLUMNS = {"finish_time": "finish_time_s"}
+#: The storage column's own name, folded to the caller's before `_stage_clear`,
+#: so a caller who read the column in an export can still say it.
+_RESULT_CLEAR_ALIASES = {"finish_time_s": "finish_time"}
+#: Prose for `status_reverted_note` — named after the field that actually held
 #: a value, never the fixed three regardless of what the caller cleared.
 _RESULT_FIELD_PROSE = {
     "debrief": "debrief",
-    "finish_time_s": "finish time",
+    "finish_time": "finish time",
     "linked_activity_id": "linked ride",
 }
 #: `update_event`'s and `record_race_result`'s storage columns, named back for
@@ -159,21 +180,33 @@ _RESULT_STORAGE_COLUMNS: dict[str, str | None] = {
 #:
 #: The measured channels are here because the null-preserving import merge and
 #: the placeholder fold together mean a spurious stored measurement (an NP of
-#: 450 from a bad sensor read) can only be corrected by a later *positive*
-#: payload — a re-sync of 0 or null never lowers it, and nothing else deletes a
-#: row's figure. The clear verb is the deliberate exception to "never overwrite
-#: with a null", and it holds until the platform next sends a positive value
-#: for that channel. `calories` is not here: it is import-only, and a legacy 0
-#: already reads as absent through `_positive`.
+#: 450 from a bad sensor read, a spurious 4000 kcal) survives every zero or null
+#: re-sync and is otherwise replaced only by a different *positive* payload —
+#: nothing else deletes a row's figure. The clear verb is the deliberate
+#: exception to "never overwrite with a null". `calories` belongs with them: it
+#: is import-only like NP and feeds the day's `measured_exercise_kcal`, so a
+#: figure that could never be removed would sit in every target for that date.
+#:
+#: The clear is remembered, in `activities.cleared_channels_json`
+#: (`{channel: value_that_was_cleared}`): Garmin keeps sending the bogus value
+#: and the coaching skill re-imports the last week every session, so a clear
+#: that the identical payload undid would last until the next sync. See
+#: `import_activities` for the merge rule.
 CLEARABLE_ACTIVITY_FIELDS = (
     "avg_hr",
     "avg_power",
+    "calories",
     "feel",
     "max_hr",
     "max_power",
     "normalized_power",
     "note",
     "rpe",
+)
+#: The clearable fields that are measurements the import writes — the ones a
+#: clear has to remember, because the platform will send them again.
+_MEASURED_CLEARABLE_CHANNELS = tuple(
+    field for field in CLEARABLE_ACTIVITY_FIELDS if field in PLACEHOLDER_ZERO_FIELDS
 )
 #: `linked_activity_id` is here because "no ride linked" is the state a
 #: mislinked session has to be able to return to. `link_activity` only ever
@@ -203,8 +236,8 @@ SPORTS = ("cycling", "running", "swimming", "other")
 
 # Plausibility limits. Outside these a value is far more likely to be the wrong
 # unit or the wrong field than a real measurement, and storing it would poison
-# every zone and every load figure computed afterwards.
-WEIGHT_LIMITS_KG = (25.0, 300.0)
+# every zone and every load figure computed afterwards. `WEIGHT_LIMITS_KG` lives
+# in `training` (the nutrition layer's goal weights share it) and is imported above.
 # Above this a weight is worth querying as a possible pounds figure. It is a
 # question, not a limit: the two ranges genuinely overlap for adults.
 POUNDS_SUSPICION_KG = 120.0
@@ -305,6 +338,8 @@ def _project(row: sqlite3.Row | dict, fields: tuple[str, ...]) -> dict:
 #: (`nutrition._day_type_and_training_from_rows`) already reads it through
 #: `_positive`, so a stored 0 and a None mean the same thing.
 _ACTIVITY_GUARDED_FIELDS = PLACEHOLDER_ZERO_FIELDS
+#: The raw-by-design activity fields, read through `finite_or_none` instead.
+_ACTIVITY_RAW_FIELDS = ("distance_m", "elevation_gain_m")
 
 
 def _activity_out(row: sqlite3.Row | dict) -> dict:
@@ -329,6 +364,9 @@ def _activity_out(row: sqlite3.Row | dict) -> dict:
     out["flags"] = row_flags(out)
     for field in _ACTIVITY_GUARDED_FIELDS:
         out[field] = _positive(out.get(field))
+    # Raw by design, but never non-finite: `Infinity` is not JSON.
+    for field in _ACTIVITY_RAW_FIELDS:
+        out[field] = finite_or_none(out.get(field))
     return out
 
 
@@ -340,6 +378,8 @@ def _activity_out(row: sqlite3.Row | dict) -> dict:
 #: any TSS method, so nothing downstream reads it as a measurement — there is
 #: no confident-wrong-number surface for it to sit next to.
 _LAP_GUARDED_FIELDS = tuple(field for field in PLACEHOLDER_ZERO_FIELDS if field != "calories")
+#: The raw-by-design lap fields, read through `finite_or_none` instead.
+_LAP_RAW_FIELDS = ("distance_m", "elevation_gain_m", "avg_cadence")
 
 
 def _lap_out(row: sqlite3.Row | dict) -> dict:
@@ -353,6 +393,9 @@ def _lap_out(row: sqlite3.Row | dict) -> dict:
     out = _project(row, _LAP_OUT_FIELDS)
     for field in _LAP_GUARDED_FIELDS:
         out[field] = _positive(out.get(field))
+    # Raw by design, but never non-finite: `Infinity` is not JSON.
+    for field in _LAP_RAW_FIELDS:
+        out[field] = finite_or_none(out.get(field))
     return out
 
 
@@ -445,6 +488,18 @@ def _stage_clear(
             # response arguing with itself.
             blanked.remove(key)
     return sorted(set(cleared))
+
+
+def _fold_result_clear_aliases(clear: Any) -> Any:
+    """`finish_time_s` -> `finish_time` in a `clear` argument, shape preserved.
+
+    Anything that is not a str or a list/tuple is returned untouched so
+    `_stage_clear` still owns that refusal, as it does an unknown name.
+    """
+    names = [clear] if isinstance(clear, str) else clear
+    if not isinstance(names, (list, tuple)):
+        return clear
+    return [_RESULT_CLEAR_ALIASES.get(str(name).strip(), name) for name in names]
 
 
 def _blank_phrase(blanked: list[str]) -> str:
@@ -1560,15 +1615,19 @@ def get_zones(as_of: str | None = None, athlete_id: int = DEFAULT_ATHLETE_ID) ->
 
 def _event_out(row: dict) -> dict:
     out = dict(row)
+    # Raw by design (a legacy 0 or negative is reported as stored), but never
+    # non-finite: a restored `1e400` would serialise as `Infinity`, not JSON.
+    for field in ("distance_km", "elevation_m", "finish_time_s"):
+        out[field] = finite_or_none(out.get(field))
     # Through `_positive`: the column carries no type constraint, so a legacy
     # negative or a restored text value can be stored, and rendering either as a
     # duration is a wrong time or a raised ValueError that takes every listing
     # of the row down. The raw value is still reported; only the rendering is
     # withheld.
     seconds = _positive(out.get("finish_time_s"))
-    # `inf` passes `_positive` but cannot be turned into an int, and a fraction of a
-    # second would render as a zero-length finish.
-    if seconds is not None and math.isfinite(seconds) and int(seconds) > 0:
+    # `_positive` already withholds a non-finite value; what is left to guard is a
+    # fraction of a second, which would render as a zero-length finish.
+    if seconds is not None and int(seconds) > 0:
         out["finish_time"] = format_duration(int(seconds))
     # Bookkeeping for the next retraction; no caller can read or pass it back.
     out.pop("pre_result_status", None)
@@ -1782,21 +1841,26 @@ def record_race_result(
     text never overwrites the stored one — see `_stage_text`. `clear=[...]` is
     the explicit way to empty one, and it is not a result: clearing never
     completes an upcoming event. A result is three things, so all three are
-    clearable — `clear=["debrief", "finish_time_s", "linked_activity_id"]`
-    retracts one filed against the wrong race entirely. Clearing only the
-    debrief left a finish time on an again-upcoming event and a ride `get_week`
-    still read as that race's.
+    clearable — `clear=["debrief", "finish_time", "linked_activity_id"]`
+    retracts one filed against the wrong race entirely (`finish_time_s`, the
+    storage column, is still accepted as an alias). Clearing only the debrief
+    left a finish time on an again-upcoming event and a ride `get_week` still
+    read as that race's.
 
     Retracting all three at once, on a call that actually cleared something
     and left the event with no result at all, reverts `status` from
     `completed` back to the status a result completed it from (`upcoming`),
     unless `status` is given explicitly in the same call. It reverts only a
-    completion a result produced: the status a result auto-completed the event
-    FROM is recorded, and a hand status write (here or in `update_event`)
-    consumes that record. An event completed by `add_event`'s past-date
-    default, by a hand status write, or before that record existed keeps
-    `completed`, and the response says so in `status_kept_note` — there is
-    nothing to revert to. The response names a revert in `status_reverted_note`.
+    completion a result produced: the status a result completed the event
+    FROM is recorded — including when the result arrives beside an explicit
+    `completed`, which is the same completion — and a status write that
+    arrives with no result, or with a status other than `completed`, is the
+    caller's word about the outcome and consumes that record (as does a hand
+    write in `update_event`). An event completed by `add_event`'s past-date
+    default, by a hand status write, or before that record existed and that
+    migration 9's backfill could not attribute to a result, keeps `completed`,
+    and the response says so in `status_kept_note`. The response names a
+    revert in `status_reverted_note`.
     A call that cleared nothing never reverts status this way, whatever result
     fields happen to be empty — a bare existence probe on an event a
     past-dated `add_event` already completed with no result must not rewrite
@@ -1854,14 +1918,28 @@ def record_race_result(
         if seconds is not None:
             updates["finish_time_s"] = seconds
         blanked = _stage_text(updates, {"debrief": debrief})
-        cleared = _stage_clear(updates, clear, CLEARABLE_RESULT_FIELDS, blanked)
+        # Staged under the caller's name, translated to the column afterwards, so
+        # `_stage_clear`'s both-given refusal and its unknown-name refusal speak
+        # `finish_time`, the word the caller used, not the storage column.
+        if "finish_time_s" in updates:
+            updates["finish_time"] = updates.pop("finish_time_s")
+        cleared = _stage_clear(
+            updates, _fold_result_clear_aliases(clear), CLEARABLE_RESULT_FIELDS, blanked
+        )
+        for name, column in _RESULT_CLEAR_COLUMNS.items():
+            if name in updates:
+                updates[column] = updates.pop(name)
+
+        def _column(field: str) -> str:
+            return _RESULT_CLEAR_COLUMNS.get(field, field)
 
         # A result is three fields; retracting all three — the docstring's own
-        # recipe, `clear=["debrief", "finish_time_s", "linked_activity_id"]` —
+        # recipe, `clear=["debrief", "finish_time", "linked_activity_id"]` —
         # left `completed` standing over an event with no time, no ride and no
         # debrief. Reverting mirrors the auto-complete below, the other way.
         def _final(field: str) -> Any:
-            return updates[field] if field in updates else event.get(field)
+            column = _column(field)
+            return updates[column] if column in updates else event.get(column)
 
         no_result_left = all(_final(field) is None for field in CLEARABLE_RESULT_FIELDS)
         # Gated on an actual retraction, not just on "nothing survives": a
@@ -1883,7 +1961,7 @@ def record_race_result(
         # "" — so `is not None` is the whole boundary. Computed once and
         # reused for the note below, so the note can never name a field the
         # gate did not actually count.
-        retracted_fields = [field for field in cleared if event.get(field) is not None]
+        retracted_fields = [field for field in cleared if event.get(_column(field)) is not None]
         retracted = bool(retracted_fields)
         # A retraction that left no result on a `completed` event: the
         # revert's precondition. Whether it can revert is a separate question,
@@ -1895,17 +1973,12 @@ def record_race_result(
             and "status" not in updates
             and event["status"] == "completed"
         )
-        # The status a result auto-completed this event FROM, if one did and
-        # nothing has written status since. NULL is "no result completed it".
+        # The status a result completed this event FROM, if one did and
+        # nothing has written status since. NULL is "no recorded pre-result
+        # status" — completed by hand or by the past-date default, or before
+        # the record existed — which is not the same as "no result completed it".
         recorded = event.get("pre_result_status")
         status_reverted = retracting_completed and recorded is not None
-        if status_reverted:
-            updates["status"] = recorded
-            updates["pre_result_status"] = None
-        elif "status" in updates:
-            # The caller's word supersedes the record, as in `update_event`.
-            updates["pre_result_status"] = None
-
         # After the fields, not before them, and on the result itself rather
         # than on "did anything change". Auto-completing first meant a bare
         # `record_race_result(event_id)` — a partial retry, an existence probe —
@@ -1914,13 +1987,36 @@ def record_race_result(
         # Erasing a debrief is a change and still not a result, which is why
         # this reads the fields and not the length of `updates`.
         carries_result = activity is not None or seconds is not None or bool(updates.get("debrief"))
-        if carries_result and "status" not in updates and event["status"] == "upcoming":
-            # No result recorded yet, so filing one completes it. An event
-            # already marked abandoned or dns keeps that: it is the outcome.
+        if status_reverted:
+            # A call that clears cannot also carry a result (a value beside its
+            # clear is refused, and `retracted` needs every field empty), so
+            # this branch and the completion below never both apply.
+            updates["status"] = recorded
+            updates["pre_result_status"] = None
+        elif (
+            carries_result
+            and event["status"] == "upcoming"
+            and updates.get("status", "completed") == "completed"
+        ):
+            # No result recorded yet, so filing one completes it — and a result
+            # beside an explicit `completed` is the same completion, so it
+            # records the revert point too; treating it as a hand write left the
+            # retraction unable to undo it, under a note saying no result had
+            # completed the event. An event already marked abandoned or dns
+            # keeps that: it is the outcome.
             updates["status"] = "completed"
             # Recorded so a full retraction can undo exactly this and nothing
             # else; see `_migrate_8_pre_result_status`.
             updates["pre_result_status"] = event["status"]
+        elif "status" in updates and not (
+            carries_result and event["status"] == "completed" and updates["status"] == "completed"
+        ):
+            # The caller's word supersedes the record, as in `update_event`: a
+            # status with no result behind it, or one that is not `completed`.
+            # An explicit `completed` beside a result on an event that is
+            # already `completed` restates what is stored and leaves the record
+            # alone.
+            updates["pre_result_status"] = None
 
         if updates:
             assignments = ", ".join(f"{key} = ?" for key in updates)
@@ -1963,9 +2059,9 @@ def record_race_result(
         )
     elif retracting_completed:
         result["status_kept_note"] = (
-            f"'{event['name']}' had its {joined} cleared and status stays completed: no "
-            "result completed it (it was completed by hand, by add_event's past-date "
-            "default, or before that was recorded), so there is nothing to revert to. Pass "
+            f"'{event['name']}' had its {joined} cleared and status stays completed: there is "
+            "no recorded pre-result status to revert to (completed by hand, by add_event's "
+            "past-date default, or a status written since), so nothing was reverted. Pass "
             "status explicitly ('upcoming', 'abandoned', 'dns') if that is wrong."
         )
     if activity is not None:
@@ -1983,6 +2079,45 @@ def record_race_result(
 # --------------------------------------------------------------------------
 # activities
 # --------------------------------------------------------------------------
+
+
+def _read_cleared_channels(cell: Any) -> tuple[dict[str, float], bool]:
+    """The durable-clear record on an activity row: (record, unreadable).
+
+    An unreadable cell — bad JSON, not an object, a channel that is not a
+    measured one, a value that is not a finite number — reads as *no record*
+    and says so, rather than raising: it is bookkeeping, and one damaged cell
+    must not refuse a whole weekly sync or an unrelated annotation. The worst
+    case of treating it as empty is that one bogus figure comes back once,
+    which the response names.
+    """
+    if cell is None:
+        return {}, False
+    try:
+        record = json.loads(cell)
+    except (TypeError, ValueError):
+        return {}, True
+    if not isinstance(record, dict):
+        return {}, True
+    clean: dict[str, float] = {}
+    for channel, value in record.items():
+        if (
+            channel not in _MEASURED_CLEARABLE_CHANNELS
+            or isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+        ):
+            return {}, True
+        clean[channel] = float(value)
+    return clean, False
+
+
+#: What an unreadable durable-clear record costs, said where it was met.
+_UNREADABLE_CLEAR_NOTE = (
+    "the record of measured channels cleared on this ride is unreadable, so it was treated as "
+    "empty: a value that was cleared may have come back from Garmin. Clear it again with "
+    "annotate_activity if it did."
+)
 
 
 def _same(left: Any, right: Any) -> bool:
@@ -2011,6 +2146,13 @@ def import_activities(payload: Any, athlete_id: int = DEFAULT_ATHLETE_ID) -> dic
     and the ride would keep its load number while losing the field that
     produced it.
 
+    **A cleared channel stays cleared for the same value.** `annotate_activity`
+    can erase a measured channel that was stored wrong, and Garmin keeps
+    sending it; so the erase records the value it removed, and an incoming
+    positive value equal to that one is treated as absent (the ride is
+    `unchanged`). A *different* positive value replaces it as usual and drops
+    the record, because that is a new measurement.
+
     Returns counts plus, for every rejected item, the reason. An activity with
     no `activityId` or no readable start time is rejected; an unknown extra key
     never is.
@@ -2025,6 +2167,7 @@ def import_activities(payload: Any, athlete_id: int = DEFAULT_ATHLETE_ID) -> dic
     updated: list[dict] = []
     unchanged: list[dict] = []
     rejected: list[dict] = []
+    unreadable_records: list[dict] = []
     stamp = now_utc()
 
     with open_db() as conn:
@@ -2045,7 +2188,7 @@ def import_activities(payload: Any, athlete_id: int = DEFAULT_ATHLETE_ID) -> dic
             # ride and anchored its data-quality flags to no identifiable
             # activity.
             existing = conn.execute(
-                f"SELECT {_ACTIVITY_SELECT} FROM activities "
+                f"SELECT {_ACTIVITY_SELECT}, cleared_channels_json FROM activities "
                 f"WHERE athlete_id = ? AND garmin_activity_id = ?",
                 (athlete_id, row["garmin_activity_id"]),
             ).fetchone()
@@ -2076,6 +2219,17 @@ def import_activities(payload: Any, athlete_id: int = DEFAULT_ATHLETE_ID) -> dic
                 continue
 
             current = _dict(existing) or {}
+            # Bookkeeping, popped so it can never reach a projection, a merge
+            # comparison or `changed_fields`.
+            cleared_cell = current.pop("cleared_channels_json", None)
+            cleared_record, unreadable = _read_cleared_channels(cleared_cell)
+            if unreadable:
+                unreadable_records.append(
+                    {
+                        "garmin_activity_id": current["garmin_activity_id"],
+                        "note": _UNREADABLE_CLEAR_NOTE,
+                    }
+                )
             # The row as it will stand after the merge, so the flags describe
             # what is stored rather than what this particular payload carried.
             merged = {
@@ -2086,6 +2240,21 @@ def import_activities(payload: Any, athlete_id: int = DEFAULT_ATHLETE_ID) -> dic
                     if value is not None and field in _IMPORT_FIELDS
                 },
             }
+            # A channel the athlete cleared stays NULL when Garmin sends the
+            # very value that was cleared; a different positive value is a new
+            # measurement, lands as usual and retires the record. A record
+            # entry is only ever dropped by a payload that also changes that
+            # field, so a record-only change never occurs on its own.
+            remaining = dict(cleared_record)
+            for channel, cleared_value in cleared_record.items():
+                incoming = row.get(channel)
+                if incoming is None:
+                    continue
+                if _same(incoming, cleared_value):
+                    merged[channel] = current.get(channel)
+                else:
+                    del remaining[channel]
+            record_changed = remaining != cleared_record
             # Derived, not merged. A payload with no local start time carries a
             # UTC-derived local_date that is non-None, so merging it as an
             # ordinary field let a thin re-sync move an evening ride to the next
@@ -2097,16 +2266,21 @@ def import_activities(payload: Any, athlete_id: int = DEFAULT_ATHLETE_ID) -> dic
                 for field in _IMPORT_FIELDS
                 if not _same(merged.get(field), current.get(field))
             }
-            if not changes:
+            if not changes and not record_changed:
                 unchanged.append(_activity_out(current))
                 continue
             # Serialised here rather than above, so an unchanged ride — the
             # common case on a re-sync — never pays for a dump it discards.
             raw = json.dumps(item, sort_keys=True, ensure_ascii=False)
-            assignments = ", ".join(f"{key} = ?" for key in changes)
+            writes = dict(changes)
+            if record_changed:
+                writes["cleared_channels_json"] = (
+                    json.dumps(remaining, sort_keys=True) if remaining else None
+                )
+            assignments = ", ".join(f"{key} = ?" for key in writes)
             conn.execute(
                 f"UPDATE activities SET {assignments}, raw_json = ?, imported_at = ? WHERE id = ?",
-                (*changes.values(), raw, stamp, current["id"]),
+                (*writes.values(), raw, stamp, current["id"]),
             )
             stored = conn.execute(
                 f"SELECT {_ACTIVITY_SELECT} FROM activities WHERE id = ?", (current["id"],)
@@ -2117,6 +2291,8 @@ def import_activities(payload: Any, athlete_id: int = DEFAULT_ATHLETE_ID) -> dic
             # stored value — so it is never a phantom, and a re-sync that moves a
             # ride's day is a change the caller must be told about.
             entry["changed_fields"] = caller_fields(changes, {})
+            if unreadable:
+                entry["cleared_channels_note"] = _UNREADABLE_CLEAR_NOTE
             updated.append(entry)
 
     result: dict[str, Any] = {
@@ -2137,6 +2313,8 @@ def import_activities(payload: Any, athlete_id: int = DEFAULT_ATHLETE_ID) -> dic
         for entry in [*inserted, *updated, *unchanged]
         if entry.get("flags")
     ]
+    if unreadable_records:
+        result["unreadable_cleared_records"] = unreadable_records
     if flagged:
         result["flags"] = flagged
         result["flags_note"] = (
@@ -2202,73 +2380,76 @@ def import_activity_laps(
                 (activity["id"],),
             )
         ]
-
-    # A stored 0 counts as untimed, not as a zero-length lap: it is the same
-    # placeholder the ride's own duration can carry, and adding it to the sum
-    # would understate the total and manufacture a shortfall against the ride.
-    timed = [lap for lap in stored if _positive(lap["duration_s"]) is not None]
-    total = sum(lap["duration_s"] for lap in timed)
-    untimed = len(stored) - len(timed)
-    result: dict[str, Any] = {
-        "activity_id": activity["id"],
-        "garmin_activity_id": activity["garmin_activity_id"],
-        "stored_laps": len(stored),
-        "laps": stored,
-        "lap_total_seconds": round(total),
-    }
-    # The cross-check is one-directional once a lap has no duration. A partial
-    # sum can never *clear* it — the missing laps could account for any
-    # shortfall, which is why a lap with no duration must not be read as zero
-    # and accused of a gap. But it can still *fail* it: the untimed laps can
-    # only add time, so a partial sum already past the activity's duration is a
-    # mismatch no missing lap can explain, and suppressing that let a genuine
-    # wrong-ride import through in silence.
-    # A stored zero goes with the null, not with the real durations. Manual
-    # entries and thin payloads carry `"duration": 0`, and `normalize_activity`
-    # stores NULL for a placeholder zero — this `_positive` read is defence for
-    # a row stored before the fold or restored by `import_data` from an older
-    # export. Without it, reading a
-    # placeholder as a length made the ride's own splits get accused of
-    # belonging to a different ride — the zero-versus-null rule one comparison
-    # over: a placeholder zero is not a measurement, and comparing against it
-    # manufactures the deviation. Anything at or below zero, in fact, which is
-    # the same test `compute_activity_load` applies before it will score a
-    # ride.
-    ride_seconds = _positive(activity.get("duration_s"))
-    overshoot = ride_seconds is not None and total - ride_seconds > 60
-    shortfall = ride_seconds is not None and ride_seconds - total > 60
-    if untimed:
-        result["laps_missing_duration"] = untimed
-    # Always said, in every branch. "No warning" alone cannot distinguish a sum
-    # that matched from one that was never compared, and a model reading the
-    # absence as verification is the failure this key exists to prevent.
-    if ride_seconds is None:
-        result["duration_check"] = (
-            f"the activity carries no usable duration, so the {round(total)} s of laps could "
-            "not be checked against it."
-        )
-    elif untimed:
-        result["duration_check"] = (
-            f"{untimed} of {len(stored)} laps carry no duration, so the {round(total)} s "
-            "total covers only part of the ride"
-            + (
-                " — and already exceeds it, which no missing lap can explain."
-                if overshoot
-                else ", and a shortfall against it could be those laps rather than a gap."
+        # The whole response is built inside the transaction. It rounds and sums
+        # stored numbers, and a failure out here after the DELETE/INSERTs had
+        # committed reported a refusal for laps the database already held (or,
+        # under `replace`, had already lost). Inside, the import rolls back with it.
+        # A stored 0 counts as untimed, not as a zero-length lap: it is the same
+        # placeholder the ride's own duration can carry, and adding it to the sum
+        # would understate the total and manufacture a shortfall against the ride.
+        timed = [lap for lap in stored if _positive(lap["duration_s"]) is not None]
+        total = sum(lap["duration_s"] for lap in timed)
+        untimed = len(stored) - len(timed)
+        result: dict[str, Any] = {
+            "activity_id": activity["id"],
+            "garmin_activity_id": activity["garmin_activity_id"],
+            "stored_laps": len(stored),
+            "laps": stored,
+            "lap_total_seconds": round(total),
+        }
+        # The cross-check is one-directional once a lap has no duration. A partial
+        # sum can never *clear* it — the missing laps could account for any
+        # shortfall, which is why a lap with no duration must not be read as zero
+        # and accused of a gap. But it can still *fail* it: the untimed laps can
+        # only add time, so a partial sum already past the activity's duration is a
+        # mismatch no missing lap can explain, and suppressing that let a genuine
+        # wrong-ride import through in silence.
+        # A stored zero goes with the null, not with the real durations. Manual
+        # entries and thin payloads carry `"duration": 0`, and `normalize_activity`
+        # stores NULL for a placeholder zero — this `_positive` read is defence for
+        # a row stored before the fold or restored by `import_data` from an older
+        # export. Without it, reading a
+        # placeholder as a length made the ride's own splits get accused of
+        # belonging to a different ride — the zero-versus-null rule one comparison
+        # over: a placeholder zero is not a measurement, and comparing against it
+        # manufactures the deviation. Anything at or below zero, in fact, which is
+        # the same test `compute_activity_load` applies before it will score a
+        # ride.
+        ride_seconds = _positive(activity.get("duration_s"))
+        overshoot = ride_seconds is not None and total - ride_seconds > 60
+        shortfall = ride_seconds is not None and ride_seconds - total > 60
+        if untimed:
+            result["laps_missing_duration"] = untimed
+        # Always said, in every branch. "No warning" alone cannot distinguish a sum
+        # that matched from one that was never compared, and a model reading the
+        # absence as verification is the failure this key exists to prevent.
+        if ride_seconds is None:
+            result["duration_check"] = (
+                f"the activity carries no usable duration, so the {round(total)} s of laps could "
+                "not be checked against it."
             )
-        )
-    else:
-        result["duration_check"] = (
-            f"the {_plural(len(timed), 'lap')} {_agree(len(timed), 'sum')} to {round(total)} s "
-            f"against the activity's {round(ride_seconds)} s"
-            + ("." if not (overshoot or shortfall) else " — see warning.")
-        )
-    if overshoot or (shortfall and not untimed):
-        result["warning"] = (
-            f"the {_plural(len(timed), 'timed lap')} {_agree(len(timed), 'sum')} to "
-            f"{round(total)} s but the activity is {round(ride_seconds)} s. Either these "
-            "splits belong to a different ride, or the file has gaps the splits do not cover."
-        )
+        elif untimed:
+            result["duration_check"] = (
+                f"{untimed} of {len(stored)} laps carry no duration, so the {round(total)} s "
+                "total covers only part of the ride"
+                + (
+                    " — and already exceeds it, which no missing lap can explain."
+                    if overshoot
+                    else ", and a shortfall against it could be those laps rather than a gap."
+                )
+            )
+        else:
+            result["duration_check"] = (
+                f"the {_plural(len(timed), 'lap')} {_agree(len(timed), 'sum')} to {round(total)} s "
+                f"against the activity's {round(ride_seconds)} s"
+                + ("." if not (overshoot or shortfall) else " — see warning.")
+            )
+        if overshoot or (shortfall and not untimed):
+            result["warning"] = (
+                f"the {_plural(len(timed), 'timed lap')} {_agree(len(timed), 'sum')} to "
+                f"{round(total)} s but the activity is {round(ride_seconds)} s. Either these "
+                "splits belong to a different ride, or the file has gaps the splits do not cover."
+            )
     return result
 
 
@@ -2291,10 +2472,13 @@ def annotate_activity(
     that was stored against the wrong ride, pass `clear=["note"]`.
 
     `clear` also erases a measured channel (`normalized_power`, `avg_power`,
-    `max_power`, `avg_hr`, `max_hr`) that was stored wrong: an import never
-    lowers a stored measurement, so a bogus NP could otherwise only be replaced
-    by a later positive payload. The erase holds until the platform next sends
-    a positive value for that channel.
+    `max_power`, `avg_hr`, `max_hr`, `calories`) that was stored wrong: a zero
+    or null in a re-sync never lowers a stored measurement, so a bogus NP from
+    a bad sensor read (or a spurious 4000 kcal) can only be corrected by
+    clearing it — load then falls back to average power, and the day's
+    measured exercise calories become unknown. The clear is remembered: a
+    re-sync carrying the same value is ignored, and only a different positive
+    value replaces it.
     """
     updates: dict[str, Any] = {}
     if rpe is not None:
@@ -2314,8 +2498,29 @@ def annotate_activity(
             _nothing_given(blanked, "nothing to store — pass rpe, feel, note or clear")
         )
 
+    measured = [channel for channel in cleared if channel in _MEASURED_CLEARABLE_CHANNELS]
+    remembered: dict[str, float] = {}
+    unreadable = False
     with open_db() as conn:
         activity = _find_activity(conn, athlete_id, activity_id, garmin_activity_id)
+        if measured:
+            # Read before the erase: the value about to be removed is what the
+            # record has to hold, and a NULL has no value to remember. The raw
+            # cell, not the projection — the record is bookkeeping and is not
+            # in `_ACTIVITY_OUT_FIELDS`.
+            current = conn.execute(
+                f"SELECT cleared_channels_json, {', '.join(measured)} FROM activities WHERE id = ?",
+                (activity["id"],),
+            ).fetchone()
+            record, unreadable = _read_cleared_channels(current["cleared_channels_json"])
+            for channel in measured:
+                # `_positive`: a legacy stored 0 is the placeholder the fold
+                # refuses, so there is no measurement in it to remember.
+                value = _positive(current[channel])
+                if value is not None:
+                    remembered[channel] = record[channel] = value
+            if remembered:
+                updates["cleared_channels_json"] = json.dumps(record, sort_keys=True)
         assignments = ", ".join(f"{key} = ?" for key in updates)
         conn.execute(
             f"UPDATE activities SET {assignments}, annotated_at = ? WHERE id = ?",
@@ -2324,11 +2529,20 @@ def annotate_activity(
         stored = conn.execute(
             f"SELECT {_ACTIVITY_SELECT} FROM activities WHERE id = ?", (activity["id"],)
         ).fetchone()
-    return {
-        "updated_fields": caller_fields(updates, {}),
+    result = {
+        "updated_fields": caller_fields(updates, {"cleared_channels_json": None}),
         "stored": _activity_out(stored),
         **_clear_notes(cleared, blanked, CLEARABLE_ACTIVITY_FIELDS),
     }
+    if remembered:
+        result["cleared_measurements"] = remembered
+        result["durable_clear_note"] = (
+            f"{', '.join(sorted(remembered))} will stay empty through a re-import: a re-sync "
+            "carrying the same value is ignored, and a different positive value replaces it."
+        )
+    if unreadable:
+        result["cleared_channels_note"] = _UNREADABLE_CLEAR_NOTE
+    return result
 
 
 def list_activities(
@@ -3790,15 +4004,27 @@ _SQLITE_INT = (-(2**63), 2**63 - 1)
 #: The numeric cells a restore checks, per table: column -> (kind, limits,
 #: nullable). Limits are the ones the write tools enforce, so a restored
 #: database cannot hold what the tools would have refused. `limits` is a range,
-#: a callable returning one, or None for "type and finiteness only". `nullable`
-#: follows the schema: a NOT NULL column that is null or absent is refused here,
-#: because the constraint would otherwise fire mid-transaction.
+#: a callable returning one, or None for "type and finiteness only" — which is
+#: what `activities` and `activity_laps` use: their measured columns take a
+#: legacy zero, negative or fractional heart rate that the read side already
+#: treats as absent, so only text, a bool and a non-finite number are refused.
+#: `nullable` follows the schema: a NOT NULL column that is null is refused
+#: here as well as by the required-column pass, with the same message, and a
+#: test pins that the two agree.
 #:
 #: `events.finish_time_s` has no range beyond SQLite's own on purpose. Every
 #: pre-0.3.0 release could store a 0 or negative placeholder there and the read
 #: side already treats it as absent, so refusing the restore over one would lose
 #: the whole database to protect a value nothing trusts. Text or a list is still
-#: refused: that is corruption, not a legacy.
+#: refused: that is corruption, not a legacy. A duration in text ("1:02:03") is
+#: neither, and is normalised to seconds (`_RESTORE_DURATION_COLUMNS`).
+#:
+#: `daily_targets` takes `confirm_targets`' own ranges. The per-athlete BMR floor
+#: is a runtime check against the profile and is deliberately not applied here.
+#: `food_log.grams` and `meal_items.grams` take a floor only: a logged ingredient
+#: and a meal saved by portions (`count x default_portion_g`, uncapped) can both
+#: pass `GRAMS_LIMITS`, and a batch-cook meal must not make the author's own
+#: backup unrestorable.
 _RESTORE_NUMERIC_COLUMNS: dict[str, dict[str, tuple[str, Any, bool]]] = {
     "athlete": {
         "height_cm": ("real", HEIGHT_LIMITS_CM, True),
@@ -3811,13 +4037,49 @@ _RESTORE_NUMERIC_COLUMNS: dict[str, dict[str, tuple[str, Any, bool]]] = {
         "max_hr": ("int", HR_LIMITS, True),
         "resting_hr": ("int", HR_LIMITS, True),
     },
-    "events": {"finish_time_s": ("int", _SQLITE_INT, True)},
+    # `athlete_id` is checked wherever it is half of a unique key, so two keys
+    # that SQLite's affinity would make equal ("1" and 1) are compared as equal.
+    "activities": {
+        "athlete_id": ("int", _SQLITE_INT, False),
+        "duration_s": ("real", None, True),
+        "moving_duration_s": ("real", None, True),
+        "distance_m": ("real", None, True),
+        "elevation_gain_m": ("real", None, True),
+        # `real` even for the INTEGER-affinity heart rates: a legacy fractional
+        # one stored under REAL affinity must not block a restore.
+        "avg_hr": ("real", None, True),
+        "max_hr": ("real", None, True),
+        "avg_power": ("real", None, True),
+        "max_power": ("real", None, True),
+        "normalized_power": ("real", None, True),
+        "calories": ("real", None, True),
+    },
+    "activity_laps": {
+        "lap_index": ("int", _SQLITE_INT, False),
+        "duration_s": ("real", None, True),
+        "moving_duration_s": ("real", None, True),
+        "distance_m": ("real", None, True),
+        "avg_power": ("real", None, True),
+        "max_power": ("real", None, True),
+        "normalized_power": ("real", None, True),
+        "avg_hr": ("real", None, True),
+        "max_hr": ("real", None, True),
+        "avg_cadence": ("real", None, True),
+        "elevation_gain_m": ("real", None, True),
+    },
+    "events": {
+        "finish_time_s": ("int", _SQLITE_INT, True),
+        # `add_event`/`update_event` refuse a negative or non-numeric figure.
+        "distance_km": ("real", _AT_LEAST_ZERO, True),
+        "elevation_m": ("real", _AT_LEAST_ZERO, True),
+    },
     "nutrition_goals": {
         "target_weight_kg": ("real", WEIGHT_LIMITS_KG, True),
         "milestone_weight_kg": ("real", WEIGHT_LIMITS_KG, True),
         "rate_kg_per_week": ("real", RATE_KG_PER_WEEK_LIMITS, True),
     },
     "ingredients": {
+        "athlete_id": ("int", _SQLITE_INT, False),
         "kcal_100g": ("real", KCAL_100G_LIMITS, False),
         "protein_100g": ("real", MACRO_100G_LIMITS, False),
         "fiber_100g": ("real", MACRO_100G_LIMITS, False),
@@ -3830,7 +4092,11 @@ _RESTORE_NUMERIC_COLUMNS: dict[str, dict[str, tuple[str, Any, bool]]] = {
         "package_price": ("real", PACKAGE_PRICE_LIMITS, True),
         "package_weight_g": ("real", PACKAGE_WEIGHT_G_LIMITS, True),
     },
-    "meal_items": {"grams": ("real", GRAMS_LIMITS, False)},
+    "meals": {"athlete_id": ("int", _SQLITE_INT, False)},
+    "meal_items": {
+        "position": ("int", _SQLITE_INT, False),
+        "grams": ("real", _AT_LEAST_ZERO, False),
+    },
     # protein_g / fiber_g are nullable here (migration 5) and NOT NULL in
     # daily_targets: an unstated figure on a free-form estimate is not a zero.
     "food_log": {
@@ -3843,28 +4109,338 @@ _RESTORE_NUMERIC_COLUMNS: dict[str, dict[str, tuple[str, Any, bool]]] = {
         "cost": ("real", _AT_LEAST_ZERO, True),
     },
     "daily_targets": {
-        "kcal": ("real", _AT_LEAST_ZERO, False),
-        "protein_g": ("real", _AT_LEAST_ZERO, False),
-        "fiber_g": ("real", _AT_LEAST_ZERO, False),
+        "athlete_id": ("int", _SQLITE_INT, False),
+        "kcal": ("real", TARGET_KCAL_LIMITS, False),
+        "protein_g": ("real", TARGET_PROTEIN_G_LIMITS, False),
+        "fiber_g": ("real", TARGET_FIBER_G_LIMITS, False),
     },
 }
+
+#: The one text form a numeric restore cell may take: a duration, which the read
+#: side already renders (`_event_out`) and `record_race_result` accepts. Every
+#: other text in a numeric cell is corruption and stays refused.
+_RESTORE_DURATION_COLUMNS = {("events", "finish_time_s")}
+
+#: Every NOT NULL column that is not the primary key, per table, mapped to
+#: whether the schema gives it a DEFAULT (an export that predates a defaulted
+#: column may omit it; one that omits any other cannot be inserted). Written by
+#: hand from the migrations, and pinned against them by
+#: `test_restore_required_columns_match_the_schema`, so a migration that adds a
+#: NOT NULL column cannot leave this list silently short.
+_RESTORE_REQUIRED_COLUMNS: dict[str, dict[str, bool]] = {
+    "athlete": {"created_at": False, "updated_at": False},
+    "ftp_history": {
+        "athlete_id": True,
+        "value_watts": False,
+        "effective_date": False,
+        "recorded_at": False,
+    },
+    "weight_history": {
+        "athlete_id": True,
+        "value_kg": False,
+        "effective_date": False,
+        "recorded_at": False,
+    },
+    "hr_history": {"athlete_id": True, "effective_date": False, "recorded_at": False},
+    "activities": {
+        "athlete_id": True,
+        "local_date": False,
+        "source": True,
+        "imported_at": False,
+    },
+    "activity_laps": {"activity_id": False, "lap_index": False},
+    "events": {
+        "athlete_id": True,
+        "name": False,
+        "event_date": False,
+        "status": True,
+        "created_at": False,
+        "updated_at": False,
+    },
+    "planned_workouts": {
+        "athlete_id": True,
+        "spec_json": False,
+        "scheduled_date": False,
+        "status": True,
+        "created_at": False,
+        "updated_at": False,
+    },
+    "nutrition_goals": {
+        "athlete_id": True,
+        "goal_type": False,
+        "status": True,
+        "effective_date": False,
+        "created_at": False,
+        "updated_at": False,
+    },
+    "ingredients": {
+        "athlete_id": True,
+        "name": False,
+        "name_key": False,
+        "kcal_100g": False,
+        "protein_100g": False,
+        "fiber_100g": False,
+        "state": True,
+        "counts_toward_protein": True,
+        "created_at": False,
+        "updated_at": False,
+    },
+    "meals": {
+        "athlete_id": True,
+        "name": False,
+        "name_key": False,
+        "created_at": False,
+        "updated_at": False,
+    },
+    "meal_items": {
+        "meal_id": False,
+        "position": False,
+        "ingredient_id": False,
+        "grams": False,
+    },
+    "food_log": {
+        "athlete_id": True,
+        "log_date": False,
+        "slot": False,
+        "label": False,
+        "kcal": False,
+        "counts_toward_protein": True,
+        "is_estimate": True,
+        "logged_at": False,
+        "updated_at": False,
+    },
+    "daily_targets": {
+        "athlete_id": True,
+        "target_date": False,
+        "kcal": False,
+        "protein_g": False,
+        "fiber_g": False,
+        "day_type": False,
+        "source": False,
+        "created_at": False,
+        "updated_at": False,
+    },
+}
+
+#: table -> {column: (parent table, nullable)}. Resolved against the payload, not
+#: the database, because the delete sweep would empty the parents first.
+_RESTORE_FOREIGN_KEYS: dict[str, dict[str, tuple[str, bool]]] = {
+    "activity_laps": {"activity_id": ("activities", False)},
+    "events": {"linked_activity_id": ("activities", True)},
+    "planned_workouts": {"linked_activity_id": ("activities", True)},
+    "meal_items": {"meal_id": ("meals", False), "ingredient_id": ("ingredients", False)},
+    "food_log": {"ingredient_id": ("ingredients", True), "meal_id": ("meals", True)},
+}
+
+#: Unique indexes besides the primary key. A NULL part never collides (SQLite
+#: treats NULLs as distinct, and `ux_activities_garmin` is partial on that).
+_RESTORE_UNIQUE_KEYS: dict[str, tuple[tuple[str, ...], ...]] = {
+    "activities": (("athlete_id", "garmin_activity_id"),),
+    "activity_laps": (("activity_id", "lap_index"),),
+    "ingredients": (("athlete_id", "name_key"),),
+    "meals": (("athlete_id", "name_key"),),
+    "meal_items": (("meal_id", "position"),),
+    "daily_targets": (("athlete_id", "target_date"),),
+}
+
+_RESTORE_PARENT_NOUN = {"activities": "activity", "meals": "meal", "ingredients": "ingredient"}
+
+#: What every restore refusal ends with. An edit to an export changes its digest,
+#: so pointing at `expected_digest` without saying it has to go would send the
+#: reader into a second refusal.
+_RESTORE_REMEDY = (
+    "Fix the cell at the source and re-export, or edit the cell in the export and "
+    "omit expected_digest (an edit changes the digest)."
+)
+
+
+def _restore_refusal(problem: str) -> CoachError:
+    return CoachError(f"{problem} — nothing was restored. {_RESTORE_REMEDY}")
+
+
+def _restore_primary_key(table: str) -> str:
+    return "athlete_id" if table == "athlete" else "id"
 
 
 def _restore_bound(bound: float) -> str:
     return str(bound) if isinstance(bound, int) else f"{bound:g}"
 
 
+def _restore_real(value: Any, what: str) -> float:
+    try:
+        return _training_real_number(value, what)
+    except ValueError as exc:
+        raise _restore_refusal(str(exc)) from None
+
+
+def _restore_int(value: Any, what: str) -> int:
+    """A whole number inside SQLite's INTEGER, refused by cell. The first call is
+    what produces the pinned "must be a number, got 'n/a'" for text in an int
+    column; the second, "must be a whole number, got 266.5"."""
+    _restore_real(value, what)
+    try:
+        number = _training_whole_number(value, what)
+    except ValueError as exc:
+        raise _restore_refusal(str(exc)) from None
+    if not _SQLITE_INT[0] <= number <= _SQLITE_INT[1]:
+        raise _restore_refusal(f"{what} of {value!r} is outside SQLite's integer range")
+    return number
+
+
+def _restore_duration(value: str, what: str) -> int:
+    try:
+        return parse_duration(value)
+    except (ValueError, OverflowError):
+        raise _restore_refusal(
+            f"{what} of {value!r} is not a duration (seconds or H:MM:SS)"
+        ) from None
+
+
+def _restore_row(table: str, index: int, source: dict) -> dict:
+    """One row's NOT NULL cells, then its numeric cells, refused by name. Returns
+    the row with the coerced numbers in it — the source row itself when nothing
+    had to be rewritten, so a table with no checked column is not copied."""
+    row = source
+    primary = _restore_primary_key(table)
+
+    def rewrite(column: str, value: Any) -> None:
+        nonlocal row
+        if row is source:
+            row = dict(source)
+        row[column] = value
+
+    # NOT NULL first, per row, so the numeric pass below never has to guess
+    # whether an absent cell has a default. The primary key is required
+    # everywhere: foreign-key and unique-key resolution key on it.
+    for column, has_default in {primary: False, **_RESTORE_REQUIRED_COLUMNS[table]}.items():
+        what = f"tables.{table}[{index}].{column}"
+        if column not in source:
+            if not has_default:
+                raise _restore_refusal(f"{what} must not be null or absent")
+        elif source[column] is None:
+            # An explicit NULL is not the default, even where the column has one.
+            raise _restore_refusal(f"{what} must not be null")
+
+    # Keys are rewritten only when they were not already ints ("5", 5.0), so a row
+    # whose numeric cells are all absent or already numbers is not copied for them.
+    if primary in source:
+        key = _restore_int(source[primary], f"tables.{table}[{index}].{primary}")
+        if type(source[primary]) is not int:
+            rewrite(primary, key)
+
+    for column, (kind, limits, nullable) in _RESTORE_NUMERIC_COLUMNS.get(table, {}).items():
+        if column not in source:
+            continue  # absent means defaulted: the required pass refused every other case
+        what = f"tables.{table}[{index}].{column}"
+        value = source[column]
+        if value is None:
+            if not nullable:
+                raise _restore_refusal(f"{what} must not be null")
+            continue
+        if isinstance(value, str) and (table, column) in _RESTORE_DURATION_COLUMNS:
+            # Plain digits first: `int()` is exact, while `parse_duration` goes
+            # through `float()` and would round a digit string above 2**53 — and
+            # a refusal would then name a number the cell never held. A digit
+            # cell is range-checked as given; an H:MM:SS one as its seconds.
+            try:
+                _training_whole_number(value, what)
+            except ValueError:
+                value = _restore_duration(value, what)
+        number = _restore_int(value, what) if kind == "int" else _restore_real(value, what)
+        if callable(limits):
+            limits = limits()
+        if limits is not None:  # `activities` and `activity_laps` pass None: finiteness only
+            low, high = limits
+            if high == math.inf:
+                if number < low:
+                    raise _restore_refusal(
+                        f"{what} must be at least {_restore_bound(low)}, got {value!r}"
+                    )
+            elif not (low <= number <= high):
+                raise _restore_refusal(
+                    f"{what} of {value!r} is outside {_restore_bound(low)}-{_restore_bound(high)}"
+                )
+        rewrite(column, number)
+
+    for column in _RESTORE_FOREIGN_KEYS.get(table, {}):
+        if row.get(column) is not None:
+            reference = _restore_int(row[column], f"tables.{table}[{index}].{column}")
+            if type(row[column]) is not int:
+                rewrite(column, reference)
+
+    # After the numeric pass, so a list in a numeric column keeps its own "must be a
+    # number" message. What is left is text columns: SQLite cannot bind a list or an
+    # object, and would say so as "the database could not be used", naming no cell.
+    # Every key is checked, unknown ones too: JSON yields no other unbindable type, and
+    # a scalar of any kind (a number in a TEXT column, "") is stored as-is by SQLite.
+    for column, value in row.items():
+        if isinstance(value, (list, dict)):
+            raise _restore_refusal(
+                f"tables.{table}[{index}].{column} is a {type(value).__name__}, "
+                "not text, a number or null (this is not export_data output)"
+            )
+    return row
+
+
+def _restore_relations(checked: dict[str, list[dict]]) -> None:
+    """Foreign and unique keys, resolved against the payload. Each would
+    otherwise fire as an `IntegrityError` inside the transaction and come back as
+    "the coaching database could not be used", naming no cell."""
+    ids = {
+        table: {row[_restore_primary_key(table)] for row in rows} for table, rows in checked.items()
+    }
+    for table, rows in checked.items():
+        for column, (parent, _nullable) in _RESTORE_FOREIGN_KEYS.get(table, {}).items():
+            noun = _RESTORE_PARENT_NOUN[parent]
+            for index, row in enumerate(rows):
+                value = row.get(column)
+                if value is not None and value not in ids[parent]:
+                    raise _restore_refusal(
+                        f"tables.{table}[{index}].{column} points at {noun} id {value}, "
+                        f"which is not in tables.{parent}"
+                    )
+        keys = [(_restore_primary_key(table),), *_RESTORE_UNIQUE_KEYS.get(table, ())]
+        for key in keys:
+            first_seen: dict[tuple, int] = {}
+            for index, row in enumerate(rows):
+                # A column absent from a row is its default, which is 1 for the athlete.
+                parts = tuple(
+                    row.get(column, DEFAULT_ATHLETE_ID if column == "athlete_id" else None)
+                    for column in key
+                )
+                if any(part is None for part in parts):
+                    continue
+                # Text so that 5001 and "5001" — one value once SQLite's affinity has
+                # seen them — are one key here too.
+                identity = tuple(str(part) for part in parts)
+                if identity in first_seen:
+                    raise _restore_refusal(
+                        f"tables.{table}[{index}].{key[-1]} duplicates "
+                        f"tables.{table}[{first_seen[identity]}] "
+                        f"({', '.join(key)} must be unique)"
+                    )
+                first_seen[identity] = index
+
+
 def _validate_restore(tables: dict) -> dict[str, list[dict]]:
-    """Refuse a payload whose shape or numeric cells could not have come from
-    `export_data` plus the write tools, and return the rows to insert. Runs on
-    the payload alone, before the database is opened, so a refusal has deleted
-    nothing by construction.
+    """Refuse a payload that could not have come from `export_data` plus the
+    write tools, and return the rows to insert. Runs on the payload alone,
+    before the database is opened, so a refusal has deleted nothing by
+    construction.
+
+    Checked, every one by table, row and column: that each table is a list of
+    row objects (an absent key is an older export that predates the table; a
+    present one that is not a list is refused, not read as empty); every NOT NULL
+    cell, null or absent, except where the schema supplies a default; every
+    numeric cell for type, finiteness and, where the write tool has one, its
+    range; every foreign key against the ids in the payload; every unique key.
+    `_restore_relations` and `_restore_row` hold the detail.
 
     The measured columns carry no CHECK constraint, so anything a hand edit put
     there would otherwise restore cleanly and fail later, far from the cause: a
     bare `TypeError` out of `macros_for` past `_coach`'s catch, a negative
     calorie count frozen into the food log, a text FTP that takes down every
-    zone read.
+    zone read, an infinite duration that took every range holding the ride down.
 
     The returned rows carry the coerced numbers, not the cells they were read
     from: `float()` and `int()` accept full-width digits and underscores that
@@ -3872,50 +4448,19 @@ def _validate_restore(tables: dict) -> dict[str, list[dict]]:
     would store exactly the text this function exists to keep out.
     """
     for table in _EXPORT_TABLES:
-        rows = tables.get(table) or []
-        if not isinstance(rows, list):
-            raise CoachError(f"tables.{table} must be a list of rows")
-        for index, row in enumerate(rows):
+        if table in tables and not isinstance(tables[table], list):
+            raise _restore_refusal(f"tables.{table} must be a list of rows")
+        for index, row in enumerate(tables.get(table, [])):
             if not isinstance(row, dict):
-                raise CoachError(
-                    f"tables.{table}[{index}] is a {type(row).__name__}, not a row object. "
-                    "This is not export_data output; nothing was restored."
+                raise _restore_refusal(
+                    f"tables.{table}[{index}] is a {type(row).__name__}, not a row object "
+                    "(this is not export_data output)"
                 )
-    checked: dict[str, list[dict]] = {}
-    for table in _EXPORT_TABLES:
-        columns = _RESTORE_NUMERIC_COLUMNS.get(table, {})
-        rows = []
-        for index, source in enumerate(tables.get(table) or []):
-            row = dict(source)
-            for column, (kind, limits, nullable) in columns.items():
-                what = f"tables.{table}[{index}].{column}"
-                value = row.get(column)
-                if value is None:
-                    if not nullable:
-                        raise CoachError(f"{what} must not be null")
-                    continue
-                number = _real_number(value, what)
-                if kind == "int":
-                    number = _whole_number(value, what)
-                if callable(limits):
-                    limits = limits()
-                if limits is not None:
-                    low, high = limits
-                    if high == math.inf:
-                        if number < low:
-                            raise CoachError(
-                                f"{what} must be at least {_restore_bound(low)}, got {value!r} "
-                                "— nothing was restored. Fix the cell in the export, or re-export."
-                            )
-                    elif not (low <= number <= high):
-                        raise CoachError(
-                            f"{what} of {value!r} is outside "
-                            f"{_restore_bound(low)}-{_restore_bound(high)} — nothing was "
-                            "restored. Fix the cell in the export, or re-export."
-                        )
-                row[column] = number
-            rows.append(row)
-        checked[table] = rows
+    checked = {
+        table: [_restore_row(table, index, row) for index, row in enumerate(tables.get(table, []))]
+        for table in _EXPORT_TABLES
+    }
+    _restore_relations(checked)
     return checked
 
 
@@ -3934,20 +4479,36 @@ def import_data(data: dict, force: bool = False, expected_digest: str | None = N
     An export from a newer schema than this build understands is refused
     outright — the missing columns would be dropped silently on insert.
 
-    Numeric cells are checked before anything is deleted, and a bad one is
-    refused by table, row and column. Every measured column of `athlete`,
-    `ftp_history`, `weight_history`, `hr_history`, `events`, `nutrition_goals`,
-    `ingredients`, `meal_items`, `food_log` and `daily_targets` is validated:
-    against the range the write tool enforces where there is one (FTP, weight,
-    HR, height, birth year, the ingredient figures, a meal's grams, a goal's
-    weights and rate), and for the food log and daily targets against a floor
-    of 0. A NOT NULL column that is null or absent is refused the same way. The
-    number that was checked is what gets inserted, so text SQLite's affinity
-    would leave as TEXT never reaches a table. `events.finish_time_s` is the
-    exception: a legacy 0 or negative placeholder restores as it always did and
-    reads as absent, and only SQLite's own 64-bit range bounds it.
+    An export from before schema v9 (or with no `schema_version`) gets migration
+    9's `pre_result_status` backfill applied after the insert, as an in-place
+    upgrade would have; a v9 export's NULLs are left exactly as exported.
 
-    Every refusal is raised as a `CoachError`.
+    The payload is checked before anything is deleted, and a bad cell is
+    refused by table, row and column (`tables.events[0].distance_km`). Checked:
+    that every table is a list of row objects (an absent key is an older export
+    that predates the table; a present non-list is refused, never read as empty);
+    every NOT NULL cell, null or absent, except where the schema supplies a
+    default; a list or an object in any cell (SQLite cannot bind one; JSON
+    yields no other unbindable type); every numeric cell for type and finiteness — `athlete`,
+    `ftp_history`, `weight_history`, `hr_history`, `activities`, `activity_laps`,
+    `events`, `nutrition_goals`, `ingredients`, `meal_items`, `food_log` and
+    `daily_targets`; every foreign key against the ids in the payload; and every
+    unique key. Beyond type and finiteness, the range the write tool enforces
+    applies where there is one (FTP, weight, HR, height, birth year, an event's
+    distance and elevation, the ingredient figures, a goal's weights and rate, a
+    daily target's kcal, protein and fibre); the food log and a meal's grams take
+    a floor of 0; activities and laps take no range, so a legacy zero or negative
+    restores and reads as absent. The number that was checked is what gets
+    inserted, so text SQLite's affinity would leave as TEXT never reaches a table.
+    `events.finish_time_s` is the exception: a legacy 0 or negative placeholder
+    restores as it always did and reads as absent, only SQLite's own 64-bit range
+    bounds it, and a text duration ("1:02:03") is normalised to seconds.
+
+    Every refusal is raised as a `CoachError` and ends by naming both remedies:
+    fix the cell at the source and re-export, or edit it and omit
+    `expected_digest`, since an edit changes the digest. The database is left as
+    it was. The `sqlite3.IntegrityError` handler in the tool layer is a backstop
+    for a constraint this validation does not know about.
     """
     if not isinstance(data, dict) or not isinstance(data.get("tables"), dict):
         raise CoachError("data must be the object returned by export_data (with a 'tables' key)")
@@ -3990,12 +4551,11 @@ def import_data(data: dict, force: bool = False, expected_digest: str | None = N
 
         counts: dict[str, int] = {}
         for table in _EXPORT_TABLES:
-            rows = tables.get(table) or []
+            rows = tables[table]
             columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
             for row in rows:
+                # Never empty: the primary key is required of every row.
                 usable = {key: value for key, value in row.items() if key in columns}
-                if not usable:
-                    continue
                 names = ", ".join(usable)
                 placeholders = ", ".join("?" for _ in usable)
                 conn.execute(
@@ -4003,6 +4563,14 @@ def import_data(data: dict, force: bool = False, expected_digest: str | None = N
                     list(usable.values()),
                 )
             counts[table] = len(rows)
+
+        # A pre-v9 export's NULL `pre_result_status` predates migration 9's backfill, and the
+        # rows above bypass the migration (open_db() already ran it), so apply it here or a
+        # restore disagrees with an in-place upgrade. A v9 export's NULLs are already
+        # meaningful (completed by hand or by the past-date default) and must not be
+        # re-attributed. Version 0 is an export with no schema_version: as old as it gets.
+        if exported_version < 9:
+            conn.execute(PRE_RESULT_BACKFILL_SQL)
 
     return {
         "restored": True,

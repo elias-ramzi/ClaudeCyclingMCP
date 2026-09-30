@@ -35,7 +35,14 @@ from typing import Any
 from .metrics import compute_metrics
 from .spec import SpecError, load_spec
 from .store import DEFAULT_ATHLETE_ID, now_utc, open_db
-from .training import NON_STARTING_EVENT_STATUSES, _dict, _positive, _text, parse_date
+from .training import (
+    NON_STARTING_EVENT_STATUSES,
+    WEIGHT_LIMITS_KG,
+    _dict,
+    _positive,
+    _text,
+    parse_date,
+)
 from .training import agree as _agree
 from .training import caller_fields as _caller_fields
 from .training import one_of as _training_one_of
@@ -112,6 +119,17 @@ GRAMS_LIMITS = (0.0, 5000.0)
 PACKAGE_PRICE_LIMITS = (0.0, 10000.0)
 PACKAGE_WEIGHT_G_LIMITS = (0.0, 100000.0)
 RATE_KG_PER_WEEK_LIMITS = (-2.0, 2.0)
+# Below this a rate is not a rate: `5e-324` is inside the range above and divides the
+# weight gap into `Infinity`, which is not valid JSON. A zero is the way to say "no rate".
+MIN_RATE_KG_PER_WEEK = 0.01
+#: What `confirm_targets` will file for a day. Named (they were inline literals)
+#: so the restore holds a `daily_targets` row to the same ranges: no tool-written
+#: row can be outside them, since they date from the table's own commit. The
+#: BMR floor on kcal is per-athlete and computed at confirm time, so it is
+#: deliberately not part of these and not applied on restore.
+TARGET_KCAL_LIMITS = (500.0, 12000.0)
+TARGET_PROTEIN_G_LIMITS = (0.0, 500.0)
+TARGET_FIBER_G_LIMITS = (0.0, 200.0)
 #: Faster than this and the loss is water and muscle, not fat. Stored anyway —
 #: refusing an athlete's stated goal helps nobody — but said out loud.
 BRISK_RATE_KG_PER_WEEK = 1.0
@@ -836,22 +854,26 @@ def update_ingredient(
         logged = conn.execute(
             "SELECT COUNT(*) AS n FROM food_log WHERE ingredient_id = ?", (row["id"],)
         ).fetchone()["n"]
-
-    result: dict[str, Any] = {
-        # `fields` still carries storage columns at this point — see the
-        # comment above — so they are named back in the caller's vocabulary.
-        "updated_fields": _caller_fields(fields, _INGREDIENT_STORAGE_COLUMNS),
-        "ingredient": _ingredient_out(stored),
-    }
-    result.update(_clear_notes(cleared, blanked, CLEARABLE_INGREDIENT_FIELDS))
-    if logged:
-        result["history_note"] = (
-            f"{_plural(logged, 'existing log entry')} kept the macros and cost "
-            f"they were logged with. This edit applies from the next entry onward."
-        )
-    warning = _state_warning({**stored, **fields})
-    if warning:
-        result["warnings"] = [warning]
+        # The whole response is built here, before the transaction closes. The
+        # projection parses stored JSON (`aliases_json`), and a row that cannot be
+        # parsed raises: outside the block that refusal reported "ok: false" for
+        # an UPDATE that had already committed. Inside it the UPDATE rolls back
+        # with the refusal, the same as `update_event` and `link_activity`.
+        result: dict[str, Any] = {
+            # `fields` still carries storage columns at this point — see the
+            # comment above — so they are named back in the caller's vocabulary.
+            "updated_fields": _caller_fields(fields, _INGREDIENT_STORAGE_COLUMNS),
+            "ingredient": _ingredient_out(stored),
+        }
+        result.update(_clear_notes(cleared, blanked, CLEARABLE_INGREDIENT_FIELDS))
+        if logged:
+            result["history_note"] = (
+                f"{_plural(logged, 'existing log entry')} kept the macros and cost "
+                f"they were logged with. This edit applies from the next entry onward."
+            )
+        warning = _state_warning({**stored, **fields})
+        if warning:
+            result["warnings"] = [warning]
     return result
 
 
@@ -1944,8 +1966,8 @@ def set_goal(
     One active goal at a time. Retire one with `close_goal`.
     """
     kind = _one_of(goal_type, GOAL_TYPES, "goal_type")
-    target = _optional_number(target_weight_kg, "target_weight_kg", (25.0, 300.0))
-    milestone = _optional_number(milestone_weight_kg, "milestone_weight_kg", (25.0, 300.0))
+    target = _optional_number(target_weight_kg, "target_weight_kg", WEIGHT_LIMITS_KG)
+    milestone = _optional_number(milestone_weight_kg, "milestone_weight_kg", WEIGHT_LIMITS_KG)
     rate = _optional_number(rate_kg_per_week, "rate_kg_per_week", RATE_KG_PER_WEEK_LIMITS)
     when = _today(effective_date).isoformat()
 
@@ -1958,6 +1980,11 @@ def set_goal(
         rate = 0.0
     elif rate is not None:
         expected = -1 if kind == "lose" else 1
+        if rate and abs(rate) < MIN_RATE_KG_PER_WEEK:
+            raise NutritionError(
+                f"rate_kg_per_week of {rate:g} is below {MIN_RATE_KG_PER_WEEK:g} kg/week — "
+                "pass 0 (or leave it out) for no rate, or a rate the arithmetic can use"
+            )
         if rate and (rate > 0) != (expected > 0):
             raise NutritionError(
                 f"a {kind} goal takes a {'negative' if kind == 'lose' else 'positive'} "
@@ -2004,6 +2031,7 @@ def set_goal(
         gap = round(weight["value_kg"] - target, 1)
         result["to_go_kg"] = gap
         if rate:
+            # `rate` was held to MIN_RATE_KG_PER_WEEK above, so the quotient is finite.
             result["weeks_at_rate"] = round(abs(gap / rate), 1)
     if weight is None:
         result["missing"] = ["weight"]
@@ -2055,36 +2083,14 @@ def close_goal(
     }
 
 
-def _active_goal(conn: sqlite3.Connection, athlete_id: int, on_date: str) -> dict | None:
-    """The goal in force on a date: effective at or before it, and not yet closed as of it.
-
-    Not filtered by `status`. A goal closed in June was still the goal in
-    force in April, and a deficit run back then is only readable against it —
-    `get_goal` is the status-based read of "what is active right now"; this is
-    the date-scoped one a target computation needs. `closed_date > on_date`,
-    not `>=`, so the day a goal closes belongs to whatever replaced it — a
-    replacement goal effective that same date wins the handover day. Only a
-    goal with no replacement, closed and never re-set, reads as None on its
-    own closing date.
-    """
-    return _dict(
-        conn.execute(
-            "SELECT * FROM nutrition_goals WHERE athlete_id = ? AND effective_date <= ? "
-            "AND (closed_date IS NULL OR closed_date > ?) "
-            "ORDER BY effective_date DESC, id DESC LIMIT 1",
-            (athlete_id, on_date, on_date),
-        ).fetchone()
-    )
-
-
 def get_goal(athlete_id: int = DEFAULT_ATHLETE_ID) -> dict:
     """The active goal, the history behind it, and where the athlete is against it."""
     today = date.today().isoformat()
     with open_db() as conn:
         # By status, not by date: a goal set to start next Monday is the active
-        # one and belongs in this answer. `_active_goal` is date-scoped because
-        # a *target* must be computed against the goal in force on its own day;
-        # reading the file is a different question.
+        # one and belongs in this answer. `_RangeHistory.goal` is date-scoped
+        # because a *target* must be computed against the goal in force on its
+        # own day; reading the file is a different question.
         active = _dict(
             conn.execute(
                 "SELECT * FROM nutrition_goals WHERE athlete_id = ? AND status = 'active' "
@@ -2867,7 +2873,17 @@ class _RangeHistory:
         return candidates[-1] if candidates else None
 
     def goal(self, on_date: str) -> dict | None:
-        """See `_active_goal`: effective at or before the date, and not yet closed as of it."""
+        """The goal in force on a date: effective at or before it, and not yet closed as of it.
+
+        Not filtered by `status`. A goal closed in June was still the goal in
+        force in April, and a deficit run back then is only readable against it —
+        `get_goal` is the status-based read of "what is active right now"; this is
+        the date-scoped one a target computation needs. `closed_date > on_date`,
+        not `>=`, so the day a goal closes belongs to whatever replaced it — a
+        replacement goal effective that same date wins the handover day. Only a
+        goal with no replacement, closed and never re-set, reads as None on its
+        own closing date.
+        """
         candidates = [
             row
             for row in self._goal_rows
@@ -3265,12 +3281,18 @@ def confirm_targets(
                     {"kcal": 0, "protein_g": 0, "fiber_g": 0, "day_type": suggestion["day_type"]},
                 )
                 values = {
-                    "kcal": _number(overrides.get("kcal", base["kcal"]), "kcal", (500.0, 12000.0)),
+                    "kcal": _number(
+                        overrides.get("kcal", base["kcal"]), "kcal", TARGET_KCAL_LIMITS
+                    ),
                     "protein_g": _number(
-                        overrides.get("protein_g", base["protein_g"]), "protein_g", (0.0, 500.0)
+                        overrides.get("protein_g", base["protein_g"]),
+                        "protein_g",
+                        TARGET_PROTEIN_G_LIMITS,
                     ),
                     "fiber_g": _number(
-                        overrides.get("fiber_g", base["fiber_g"]), "fiber_g", (0.0, 200.0)
+                        overrides.get("fiber_g", base["fiber_g"]),
+                        "fiber_g",
+                        TARGET_FIBER_G_LIMITS,
                     ),
                 }
                 bmr = (suggestion.get("working") or {}).get("bmr_kcal")

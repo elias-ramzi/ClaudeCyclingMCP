@@ -1268,6 +1268,32 @@ def test_a_zero_calorie_re_sync_does_not_move_the_days_target(athlete):
     assert second["training"]["activities"][0]["calories"] == 820
 
 
+def test_calories_is_clearable_and_the_day_forgets_the_figure(athlete):
+    """A spurious 4000 kcal could otherwise never leave the day: a 0 re-sync is
+    ignored and the identical payload must not bring it back."""
+    ride = _cycling_activity(9403, "2026-08-24", 3600.0, 4000.0)
+    coach.import_activities([ride])
+    before = nutrition.day_summary("2026-08-24")["training"]
+    assert before["measured_exercise_kcal"] == 4000
+
+    result = coach.annotate_activity(garmin_activity_id="9403", clear=["calories"])
+    assert result["stored"]["calories"] is None
+    assert result["cleared_measurements"] == {"calories": 4000.0}
+    after = nutrition.day_summary("2026-08-24")["training"]
+    assert after["measured_exercise_kcal"] is None
+    assert after["activities"][0]["calories"] is None
+    assert after["unmeasured_activities"] == 1
+
+    again = coach.import_activities([ride])
+    assert again["unchanged"] == 1
+    training = nutrition.day_summary("2026-08-24")["training"]
+    assert training["measured_exercise_kcal"] is None
+
+    # Just outside: a different positive figure is a new measurement.
+    coach.import_activities([_cycling_activity(9403, "2026-08-24", 3600.0, 700.0)])
+    assert nutrition.day_summary("2026-08-24")["training"]["measured_exercise_kcal"] == 700
+
+
 def test_a_legacy_zero_calories_row_prints_none_not_zero_in_training_detail(athlete):
     """A row stored before the fold can carry a raw 0; it reads as no figure
     both in the total and in the per-activity detail."""
@@ -2513,6 +2539,18 @@ def test_suggest_targets_unmeasured_activity_note_pins_the_plural(athlete):
 # single-date resolvers they hand-duplicate ---
 
 
+def _active_goal_oracle(conn, athlete_id: int, on_date: str) -> dict | None:
+    """The goal in force on a date, as independent SQL — the oracle `_RangeHistory.goal`
+    (which resolves the same rule in memory) is compared against."""
+    row = conn.execute(
+        "SELECT * FROM nutrition_goals WHERE athlete_id = ? AND effective_date <= ? "
+        "AND (closed_date IS NULL OR closed_date > ?) "
+        "ORDER BY effective_date DESC, id DESC LIMIT 1",
+        (athlete_id, on_date, on_date),
+    ).fetchone()
+    return dict(row) if row is not None else None
+
+
 def test_range_history_agrees_with_the_single_date_resolvers_at_the_edges(athlete):
     """Seeds the edge cases the duplication could silently drift on: a reach-back
     weigh-in from well before the window, a date with no weigh-in at all, a goal's
@@ -2528,7 +2566,7 @@ def test_range_history_agrees_with_the_single_date_resolvers_at_the_edges(athlet
         )
         for day in ("2026-01-01", "2026-01-05", "2026-01-09", "2026-01-10", "2026-01-15"):
             expected_weight = nutrition._latest_weight(conn, nutrition.DEFAULT_ATHLETE_ID, day)
-            expected_goal = nutrition._active_goal(conn, nutrition.DEFAULT_ATHLETE_ID, day)
+            expected_goal = _active_goal_oracle(conn, nutrition.DEFAULT_ATHLETE_ID, day)
             assert (history.weight(day) or {}).get("id") == ((expected_weight or {}).get("id")), day
             assert (history.goal(day) or {}).get("id") == ((expected_goal or {}).get("id")), day
         # The exclusive bound and the handover, spelled out rather than only
@@ -2861,3 +2899,152 @@ def test_list_meals_reads_the_ingredient_table_once(base, monkeypatch):
     assert result["count"] == 2
     reads = [s for s in statements if "FROM ingredients" in s]
     assert len(reads) == 1
+
+
+# --- round 12: the target and weight ranges are named, shared with the restore ---
+
+
+def test_a_confirmed_target_is_held_to_the_named_kcal_range(athlete):
+    over = nutrition.confirm_targets(date_str="2026-08-24", kcal=12000.5)
+    assert over["stored"] == 0
+    assert "is outside 500-12000" in over["rejections"][0]["reason"]
+    under = nutrition.confirm_targets(date_str="2026-08-24", kcal=499.5)
+    assert under["stored"] == 0
+    assert "is outside 500-12000" in under["rejections"][0]["reason"]
+    # Just inside the ceiling.
+    assert nutrition.confirm_targets(date_str="2026-08-24", kcal=12000)["stored"] == 1
+
+
+def test_a_confirmed_target_is_held_to_the_named_protein_and_fibre_ranges(athlete):
+    protein = nutrition.confirm_targets(date_str="2026-08-24", kcal=2600, protein_g=500.5)
+    assert protein["stored"] == 0
+    assert "protein_g of 500.5 is outside 0-500" in protein["rejections"][0]["reason"]
+    fibre = nutrition.confirm_targets(date_str="2026-08-24", kcal=2600, fiber_g=200.5)
+    assert fibre["stored"] == 0
+    assert "fiber_g of 200.5 is outside 0-200" in fibre["rejections"][0]["reason"]
+    accepted = nutrition.confirm_targets(
+        date_str="2026-08-24", kcal=2600, protein_g=500, fiber_g=200
+    )
+    assert accepted["stored"] == 1
+
+
+def test_a_goal_weight_is_held_to_the_shared_weight_range(athlete):
+    for field in ("target_weight_kg", "milestone_weight_kg"):
+        with pytest.raises(nutrition.NutritionError, match=rf"{field} of 24\.9 is outside 25-300"):
+            nutrition.set_goal("lose", rate_kg_per_week=-0.5, **{field: 24.9})
+        with pytest.raises(nutrition.NutritionError, match=rf"{field} of 300\.5 is outside 25-300"):
+            nutrition.set_goal("lose", rate_kg_per_week=-0.5, **{field: 300.5})
+    stored = nutrition.set_goal(
+        "lose", rate_kg_per_week=-0.5, target_weight_kg=25.0, milestone_weight_kg=300.0
+    )
+    assert stored["stored"]["target_weight_kg"] == 25.0
+    assert stored["stored"]["milestone_weight_kg"] == 300.0
+
+
+# --- review round 12, finding 4a: update_ingredient built its response after the commit ---
+
+
+def _stored_kcal() -> float:
+    conn = sqlite3.connect(store.db_path())
+    try:
+        # `base` adds Skyr first, so it is row 1.
+        return conn.execute("SELECT kcal_100g FROM ingredients WHERE id = 1").fetchone()[0]
+    finally:
+        conn.close()
+
+
+def _corrupt_aliases(value: str = "[bad") -> None:
+    conn = sqlite3.connect(store.db_path())
+    conn.execute("UPDATE ingredients SET aliases_json = ?", (value,))
+    conn.commit()
+    conn.close()
+
+
+def test_update_ingredient_refuses_before_it_commits_when_the_projection_fails(base):
+    """`_ingredient_out` parses `aliases_json`; a corrupt one used to raise after the UPDATE
+    had committed, reporting a refusal for an edit the database already held."""
+    from cycling_mcp import server
+
+    _corrupt_aliases()
+    # By id: a lookup by name parses every alias while resolving and would fail earlier.
+    with pytest.raises(ValueError):
+        nutrition.update_ingredient(ingredient_id=1, kcal_100g=5)
+    assert _stored_kcal() == 63
+
+    reply = json.loads(server.update_ingredient(ingredient_id=1, kcal_100g=5))
+    assert reply["ok"] is False
+    assert _stored_kcal() == 63
+
+
+def test_update_ingredient_commits_when_the_projection_succeeds(base):
+    """Just outside the failure: a parseable `aliases_json` commits and reports the edit."""
+    result = nutrition.update_ingredient(ingredient_id=1, kcal_100g=5)
+    assert result["ingredient"]["kcal_100g"] == 5
+    assert result["updated_fields"] == ["kcal_100g"]
+    assert _stored_kcal() == 5
+
+
+# --- review round 12, finding 9: a subnormal goal rate made weeks_at_rate Infinity ---
+
+
+def _with_weigh_in_75():
+    coach.log_weight(value_kg=75.0, effective_date="2026-08-02")
+
+
+def _goal_rows() -> int:
+    return len(nutrition.get_goal()["history"])
+
+
+def test_a_subnormal_goal_rate_is_refused_and_no_goal_is_stored(athlete):
+    _with_weigh_in_75()
+    for tiny in (-5e-324, -0.009):
+        with pytest.raises(nutrition.NutritionError, match=r"rate_kg_per_week.*0\.01"):
+            nutrition.set_goal(
+                "lose", target_weight_kg=70, rate_kg_per_week=tiny, effective_date="2026-08-05"
+            )
+    assert _goal_rows() == 0
+
+
+def test_the_smallest_accepted_goal_rate_gives_a_finite_weeks_at_rate(athlete):
+    from cycling_mcp import server
+
+    _with_weigh_in_75()
+    result = nutrition.set_goal(
+        "lose", target_weight_kg=70, rate_kg_per_week=-0.01, effective_date="2026-08-05"
+    )
+    assert result["weeks_at_rate"] == 500.0
+    assert result["to_go_kg"] == 5.0
+    reply = json.loads(
+        server.set_goal(
+            "lose", target_weight_kg=70, rate_kg_per_week=-0.01, effective_date="2026-08-06"
+        )
+    )
+    assert reply["weeks_at_rate"] == 500.0
+
+
+def test_a_zero_goal_rate_is_still_accepted_and_emits_no_weeks_at_rate(athlete):
+    _with_weigh_in_75()
+    maintain = nutrition.set_goal("maintain", rate_kg_per_week=0, effective_date="2026-08-05")
+    assert maintain["stored"]["rate_kg_per_week"] == 0.0
+    lose = nutrition.set_goal(
+        "lose", target_weight_kg=70, rate_kg_per_week=0, effective_date="2026-08-06"
+    )
+    assert lose["stored"]["rate_kg_per_week"] == 0.0
+    assert lose["to_go_kg"] == 5.0
+    assert "weeks_at_rate" not in lose
+
+
+def test_a_restored_subnormal_rate_reads_back_without_infinity(athlete):
+    """A legacy row can still carry the subnormal; nothing that reads it may divide by it."""
+    _with_weigh_in_75()
+    nutrition.set_goal(
+        "lose", target_weight_kg=70, rate_kg_per_week=-0.5, effective_date="2026-08-05"
+    )
+    conn = sqlite3.connect(store.db_path())
+    conn.execute("UPDATE nutrition_goals SET rate_kg_per_week = -5e-324")
+    conn.commit()
+    conn.close()
+    text = json.dumps(nutrition.get_goal(), allow_nan=False)
+    assert "Infinity" not in text
+    day = nutrition.suggest_targets(date_str="2026-08-10")
+    json.dumps(day, allow_nan=False)
