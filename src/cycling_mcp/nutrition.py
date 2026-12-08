@@ -2524,6 +2524,84 @@ def day_summary(date_str: str | None = None, athlete_id: int = DEFAULT_ATHLETE_I
     return summary
 
 
+_ESTIMATE_OUT_FIELDS = (
+    "ingredient_id",
+    "label",
+    "grams",
+    "kcal",
+    "protein_g",
+    "fiber_g",
+    "carbs_g",
+    "fat_g",
+    "cost",
+    "counts_toward_protein",
+    "is_estimate",
+)
+
+
+def estimate_items(
+    items: list,
+    date_str: str | None = None,
+    athlete_id: int = DEFAULT_ATHLETE_ID,
+) -> dict:
+    """What a plate would cost, before it is eaten. Writes nothing.
+
+    Each item takes exactly the shape `log_food` takes, and goes through the same
+    `_entry_row`, so the preview and the logged entry cannot disagree. An item that
+    would be refused at logging is reported in `unresolved` with the same message,
+    rather than failing the whole preview: someone building a dinner wants the
+    total of what resolved while they fix the one name that did not.
+
+    With `date_str`, the answer also carries that day's remainder and what is left
+    after this plate: "can I eat X" is a subtraction, and this is the subtraction.
+    """
+    if not isinstance(items, list):
+        raise NutritionError("items must be a list of entries, in log_food's shape")
+    day = _today(date_str).isoformat()
+    with open_db() as conn:
+        rows = _load_ingredients(conn, athlete_id)
+    resolved: list[dict] = []
+    unresolved: list[dict] = []
+    warnings: list[str] = []
+    for index, item in enumerate(items):
+        if not isinstance(item, dict):
+            unresolved.append({"index": index, "error": "each item must be an object"})
+            continue
+        try:
+            row, warning = _entry_row(item, rows, day, "snack")
+        except NutritionError as exc:
+            unresolved.append({"index": index, "error": str(exc)})
+            continue
+        resolved.append({"index": index, **{key: row[key] for key in _ESTIMATE_OUT_FIELDS}})
+        if warning:
+            warnings.append(warning)
+    for item in resolved:
+        item["counts_toward_protein"] = bool(item["counts_toward_protein"])
+        item["is_estimate"] = bool(item["is_estimate"])
+    totals = _totals(resolved)
+    out: dict[str, Any] = {
+        "items": resolved,
+        "unresolved": unresolved,
+        "totals": totals,
+        "stored": False,
+    }
+    if warnings:
+        out["warnings"] = warnings
+    if date_str is not None:
+        remaining = day_summary(day, athlete_id).get("remaining")
+        out["date"] = day
+        out["remaining_before"] = remaining
+        out["remaining_after"] = (
+            None
+            if remaining is None
+            else {
+                key: round(remaining[key] - totals[key], 1)
+                for key in ("kcal", "protein_g", "fiber_g")
+            }
+        )
+    return out
+
+
 # --------------------------------------------------------------------------
 # targets
 # --------------------------------------------------------------------------

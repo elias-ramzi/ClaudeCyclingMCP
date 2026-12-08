@@ -33,11 +33,24 @@ dev = [
     # against it. mcp happens to pull this in today; depending on that would
     # make the check vanish silently if it ever stopped.
     "jsonschema>=4.0",
+    # The web app's routes are tested offline (httpx drives Starlette's
+    # TestClient). The Agent SDK is not needed: the chat is stubbed in tests.
+    "starlette>=0.40",
+    "httpx>=0.27",
+]
+# Cuisine, the nutrition web UI (`claude-cycling-web`). Optional: the MCP server
+# itself needs none of it, and keeps its rule of no network.
+web = [
+    "starlette>=0.40",
+    "uvicorn>=0.30",
+    "claude-agent-sdk>=0.1",
+    "qrcode>=7.4",
 ]
 live = ["garminconnect>=0.2.25"]  # only for the live Garmin round-trip test
 
 [project.scripts]
 claude-cycling-mcp = "cycling_mcp.server:main"
+claude-cycling-web = "cycling_mcp.web.__main__:main"
 
 [project.urls]
 Homepage = "https://github.com/elias-ramzi/ClaudeCyclingMCP"

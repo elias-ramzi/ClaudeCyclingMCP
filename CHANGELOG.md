@@ -9,6 +9,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Cuisine, a web UI for the nutrition layer** (`claude-cycling-web`, extra `[web]`). Five views
+  in French — the day and what remains, logging from the base / a saved meal / a free estimate, a
+  plate estimator showing *reste → ce repas → après*, the week, and a food-base editor — plus a
+  weigh-in and a coach chat that runs on the user's Claude Code login through the Claude Agent SDK
+  and drives this package's own MCP server, restricted to its nutrition tools. Localhost by
+  default; `--lan` serves the home network behind a token. No build step: native `<dialog>`,
+  popover, View Transitions, `:user-invalid`, `light-dark()`, following Chrome's
+  modern-web-guidance. See [docs/web.md](docs/web.md).
+- **`estimate_meal` tool / `nutrition.estimate_items`.** Previews a plate in `log_food`'s entry
+  shape through the same `_entry_row`, without writing: per-item macros, totals, refused items
+  under `unresolved` with `log_food`'s own message, and with a date the remainder before and
+  after. The nutrition skill now answers "can I eat X?" from its `remaining_after`.
+- **`responses.call`**: the refusal-to-`{ok: false}` mapping moved out of `server._coach` so the web
+  app shares it. Behaviour unchanged.
+
 - **`confirm_targets` refuses to file a summed exercise day it cannot resolve.** When the
   recomputed suggestion's exercise sums an imported ride with a still-planned session
   (`exercise_source: "imported_activity+planned_workout"`), `confirm_targets` now refuses unless

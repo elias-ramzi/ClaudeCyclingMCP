@@ -114,6 +114,7 @@ The tools below are the nutrition layer, in the same database and for the same a
 | `suggest_targets` | Proposes kcal/protein/fibre from BMR, the day's training and the goal, showing every intermediate. Stores nothing. |
 | `confirm_targets` | Files the targets, as `confirmed` or `overridden`. Refuses anything below computed BMR. |
 | `day_summary` | The bilan: entries per slot grouped by meal, totals, targets, and what remains. |
+| `estimate_meal` | Previews a plate in `log_food`'s entry shape: per-item macros, totals, and (with a date) what remains before and after it. Writes nothing. |
 | `week_summary` | Daily rows, weekly averages against targets, the 7-day weight trend, and the food cost. |
 
 ## Coach-layer notes

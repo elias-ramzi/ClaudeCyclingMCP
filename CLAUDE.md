@@ -33,6 +33,8 @@ what the training tables say about that date.
 | `nutrition.py` | the food base, the log over it, and the target arithmetic. Every gram of it — the model never adds food up. |
 | `skills.py` | load `.claude/skills/*/SKILL.md` and serve them as MCP prompts. |
 | `server.py` | the MCP tool surface. Thin — logic lives in the modules above. |
+| `responses.py` | `call`: one operation, its refusal turned into `{ok: false, error}`. Shared by `server.py` and the web app so both report a refusal identically. |
+| `web/` | Cuisine, the nutrition web UI (`claude-cycling-web`, extra `[web]`): Starlette routes over the same functions, a no-build frontend in `web/static/`, and a coach chat that drives *this* MCP server through the Claude Agent SDK. A separate process — see [docs/web.md](docs/web.md). |
 
 **Fractions of FTP are the internal currency.** Watts are converted in at parse time and out at
 render time. If you find yourself carrying watts through the middle of the pipeline, that's a smell.
@@ -66,8 +68,12 @@ block indivisible after import.
 **`hr_note` is never a control target.** Both platforms drive on power; an HR range in a session
 description is a check figure. It is carried as message text on both sides.
 
-**The server never uploads.** No network, no credentials. Uploading lives in the skills, in front of
-a human — a MyWhoosh export spends a finite slot credit.
+**The MCP server never uploads.** No network, no credentials. Uploading lives in the skills, in front
+of a human — a MyWhoosh export spends a finite slot credit. The web app (`web/`) is the one thing in
+the repo that listens on a socket, and it is opt-in: its own extra, its own entry point, bound to
+localhost unless started with `--lan`, which requires a token. It never accepts `athlete_id` from
+the page, never exposes `import_data`/`export_data`, and its chat gets this server's nutrition tools
+and nothing else.
 
 **Purity is scoped, not absolute.** Renderers, metrics and verification are pure. The coach layer
 writes one SQLite file, at `~/.claude-cycling/coach.db` or `CLAUDE_CYCLING_DB`. Say it that way —

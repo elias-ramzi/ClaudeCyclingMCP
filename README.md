@@ -207,6 +207,7 @@ layer](https://github.com/elias-ramzi/ClaudeCyclingMCP/blob/main/docs/nutrition.
 - [Tools](https://github.com/elias-ramzi/ClaudeCyclingMCP/blob/main/docs/tools.md) — the full tool reference, plus the `.zwo` and Garmin format rules the renderers are pinned to.
 - [The coach layer](https://github.com/elias-ramzi/ClaudeCyclingMCP/blob/main/docs/coaching.md) — the database, the model-mediated ingestion flow, and every formula with its limits.
 - [The nutrition layer](https://github.com/elias-ramzi/ClaudeCyclingMCP/blob/main/docs/nutrition.md) — the food base, the freeze rule, and how a calorie target is derived from the day's training.
+- [Cuisine, the nutrition web UI](https://github.com/elias-ramzi/ClaudeCyclingMCP/blob/main/docs/web.md) — log food from a phone, estimate a plate, plan dinner, and a coach chat over the same database.
 - [Garmin schema provenance](https://github.com/elias-ramzi/ClaudeCyclingMCP/blob/main/docs/garmin-schema.md) — what the payload shape was derived against, the two silent-failure findings, and verification status.
 - [Skills](https://github.com/elias-ramzi/ClaudeCyclingMCP/blob/main/docs/skills.md) — what each bundled skill does, and the two ways one runs.
 - [Testing](https://github.com/elias-ramzi/ClaudeCyclingMCP/blob/main/docs/testing.md) — the offline gate and the live Garmin round-trip.

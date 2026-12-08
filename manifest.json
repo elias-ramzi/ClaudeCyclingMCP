@@ -236,6 +236,10 @@
       "description": "The day's bilan: entries per slot, totals, targets and what remains"
     },
     {
+      "name": "estimate_meal",
+      "description": "Preview a plate's macros and what would remain after it, without logging"
+    },
+    {
       "name": "week_summary",
       "description": "The week against its targets, the 7-day weight trend, and the food cost"
     }

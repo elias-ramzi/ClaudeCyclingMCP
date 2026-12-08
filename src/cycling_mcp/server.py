@@ -20,7 +20,6 @@ writes. `server_info` reports where that database is.
 from __future__ import annotations
 
 import json
-import sqlite3
 import sys
 from pathlib import Path
 from typing import Any
@@ -31,17 +30,15 @@ except ImportError:  # mcp SDK 1.x, where the same class is called FastMCP
     from mcp.server.fastmcp import FastMCP as _Server
 
 from . import __version__, coach, nutrition
-from .coach import CoachError
-from .garmin_import import GarminPayloadError
 from .metrics import compute_metrics, describe
-from .nutrition import NutritionError
 from .render_garmin import render_garmin as _render_garmin
 from .render_zwo import render_zwo as _render_zwo
 from .render_zwo import zwo_filename
+from .responses import call
 from .skills import Skill, _skills_dir, build_skill_message, load_skills
 from .spec import FTP_SOURCES, SpecError, load_spec
 from .spec import validate_spec as _validate_spec
-from .store import StoreError, db_status
+from .store import db_status
 from .verify import (
     compare_library_entry,
     compare_mywhoosh_import,
@@ -902,60 +899,10 @@ def spec_schema() -> str:
 def _coach(function, **kwargs) -> str:
     """Run a coach operation, turning a refusal into a readable result.
 
-    A refusal here is an answer, not a crash: "that FTP is outside the range I
-    will store" is something the caller acts on, and an exception thrown across
-    the tool boundary arrives as an error string with no structure.
+    The mapping itself lives in `responses.call`, shared with the web app so the
+    two surfaces report a refusal in the same shape.
     """
-    try:
-        result = function(**kwargs)
-    except json.JSONDecodeError as exc:
-        # A ValueError subclass, so the clause below would render corrupted
-        # stored JSON — a spec_json this server wrote and can no longer read —
-        # as an ordinary refusal. It is not one: nothing the caller passed is
-        # wrong, and the database needs looking at.
-        return _dump(
-            {
-                "ok": False,
-                "error": f"stored JSON in the coaching database could not be parsed: {exc}",
-                "database": db_status(),
-                "hint": "Restore from an export_data backup, or repair the row by hand.",
-            }
-        )
-    except (
-        CoachError,
-        NutritionError,
-        StoreError,
-        GarminPayloadError,
-        ValueError,
-        OverflowError,
-    ) as exc:
-        # OverflowError is an ArithmeticError, not a ValueError, so it needs
-        # its own name here rather than riding along with ValueError. Defense
-        # in depth: `get_form`'s own date-minus-date arithmetic cannot
-        # overflow any more (it is clamped before subtracting), but this is
-        # the backstop for the next date arithmetic that gets that order
-        # wrong, in this tool or another one — a refusal here, not a crash
-        # across the MCP boundary with no structure a caller can act on.
-        return _dump({"ok": False, "error": str(exc)})
-    except sqlite3.Error as exc:
-        # A database that cannot be read is the caller's problem to act on —
-        # usually a CLAUDE_CYCLING_DB pointing somewhere unexpected. Thrown
-        # across the tool boundary it arrives as an unstructured error with no
-        # indication of which database it was talking about.
-        return _dump(
-            {
-                "ok": False,
-                "error": f"the coaching database could not be used: {exc}",
-                "database": db_status(),
-            }
-        )
-    if "ok" in result:
-        # Every refusal is raised, so nothing should be setting this itself. A
-        # function that returned {"ok": False} used to work only because the
-        # spread below happened to come last — reorder that line and a failure
-        # is reported as a success.
-        raise RuntimeError(f"{function.__name__} returned its own 'ok' key; it should raise")
-    return _dump({"ok": True, **result})
+    return _dump(call(function, **kwargs))
 
 
 def _nutrition(function, **kwargs) -> str:
@@ -2364,6 +2311,23 @@ def day_summary(date: str | None = None) -> str:
     where the day type came from.
     """
     return _nutrition(nutrition.day_summary, date_str=date)
+
+
+@app.tool()
+def estimate_meal(items: list, date: str | None = None) -> str:
+    """Preview a plate before it is eaten: its macros, and what would remain after it.
+
+    `items` takes exactly `log_food`'s entry shape — an ingredient name or id with
+    `grams` or `portions`, or a free-form estimate with `label` and `kcal` — and
+    goes through the same arithmetic, so the preview and the logged entry agree.
+    **Nothing is stored.** An item `log_food` would refuse is reported under
+    `unresolved` with the same message, and the rest is still totalled.
+
+    Use it for "can I eat X?" and for composing a dinner: pass the athlete's
+    `date` and the answer carries `remaining_before` and `remaining_after`, which
+    is the subtraction to show. Then log what they actually eat with `log_food`.
+    """
+    return _nutrition(nutrition.estimate_items, items=items, date_str=date)
 
 
 @app.tool()
