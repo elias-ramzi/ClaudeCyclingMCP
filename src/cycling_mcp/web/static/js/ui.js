@@ -8,6 +8,8 @@ export const SLOTS = [
   ["dinner", "Dîner"],
 ];
 export const slotLabel = (slot) => Object.fromEntries(SLOTS)[slot] ?? slot;
+/** Where an entry went, for a sentence: "au dîner", but "en collation". */
+export const slotPhrase = (slot) => (slot === "snack" ? "en collation" : `au ${slotLabel(slot).toLowerCase()}`);
 
 export const DAY_TYPES = {
   rest: "Repos",
@@ -128,12 +130,63 @@ export function slotSelect(id, selected) {
 }
 
 let toastTimer;
-export function toast(message) {
+/**
+ * A short message at the bottom of the screen. With `undo`, it carries an
+ * "Annuler" button and stays longer; the same undo is what Ctrl/⌘+Z runs.
+ */
+export function toast(message, { undo } = {}) {
   const box = document.getElementById("toast");
-  box.textContent = message;
+  const children = [el("span", {}, message)];
+  if (undo) {
+    pendingUndo = { run: undo, expires: Date.now() + UNDO_WINDOW_MS };
+    children.push(el("button", { type: "button", "aria-keyshortcuts": "Control+Z Meta+Z", onclick: runUndo }, "Annuler"));
+  }
+  box.replaceChildren(...children);
   if (!box.matches(":popover-open")) box.showPopover();
+  hideToastLater(undo ? 6000 : 2600);
+}
+
+function hideToastLater(ms) {
+  const box = document.getElementById("toast");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => box.hidePopover(), 2600);
+  toastTimer = setTimeout(() => box.matches(":popover-open") && box.hidePopover(), ms);
+}
+
+// One level of undo, for the last thing logged. It expires so that a stray
+// Ctrl+Z an hour later does not silently remove a meal nobody is looking at.
+const UNDO_WINDOW_MS = 10 * 60 * 1000;
+let pendingUndo = null;
+
+/** Run the pending undo, if any. Returns whether there was one. */
+export async function runUndo() {
+  const undo = pendingUndo;
+  pendingUndo = null;
+  if (!undo || Date.now() > undo.expires) {
+    toast("Rien à annuler.");
+    return false;
+  }
+  await undo.run();
+  return true;
+}
+
+/**
+ * Toast a write that created log entries, with an undo that deletes exactly
+ * those entries — by id, so nothing logged before or since is touched.
+ */
+export function toastLogged(message, entries) {
+  const ids = (entries ?? []).map((entry) => entry.id).filter((id) => id != null);
+  if (!ids.length) return toast(message);
+  toast(message, {
+    undo: async () => {
+      const failures = [];
+      for (const id of ids) {
+        const result = await api("delete_log_entry", { entry_id: id });
+        if (!result.ok) failures.push(result.error);
+      }
+      toast(failures.length ? `Annulation incomplète : ${failures[0]}` : `Annulé : ${message}`);
+      document.dispatchEvent(new CustomEvent("cuisine:changed"));
+    },
+  });
 }
 
 let announceTimer;

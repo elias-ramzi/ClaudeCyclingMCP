@@ -1,7 +1,7 @@
 // Ajouter: log from the food base, a saved meal, or a free estimate.
 import {
   api, el, field, grams, kcal, macroLine, numberInput, numberOf, openForm, slotForNow,
-  slotLabel, slotSelect, toast, wireValidation, announce, problem,
+  slotPhrase, slotSelect, toast, toastLogged, wireValidation, announce, problem,
 } from "../ui.js";
 
 let searchTimer;
@@ -110,8 +110,13 @@ function resultRow(ingredient, slotInput, state, refresh) {
       return;
     }
     const logged = result.entries[0];
-    toast(`${logged.label} ajouté — ${kcal(logged.kcal)} au ${slotLabel(logged.slot).toLowerCase()}`);
-    for (const warning of result.warnings ?? []) toast(warning);
+    // Warnings ride in the same toast: a second toast would replace this one
+    // and take its Annuler button with it.
+    const warnings = (result.warnings ?? []).join(" · ");
+    toastLogged(
+      `${logged.label} ajouté — ${kcal(logged.kcal)} ${slotPhrase(logged.slot)}${warnings ? ` · ${warnings}` : ""}`,
+      result.entries,
+    );
     form.hidden = true;
     button.setAttribute("aria-expanded", "false");
   });
@@ -135,7 +140,12 @@ async function mealsCard(slotInput, state, refresh) {
     el("span", {}, el("strong", {}, meal.name), el("br"), el("span", { class: "muted num" }, macroLine(meal.totals))),
     el("span", { class: "row" },
       el("button", { type: "button", onclick: () => adjustMeal(meal, slotInput, state) }, "Ajuster"),
-      el("button", { type: "button", class: "primary", onclick: () => logMeal(meal, slotInput.value, state) }, "Loguer"),
+      // A meal saved for a slot logs there, whatever the time-of-day picker says:
+      // a breakfast logged at 8 pm is still breakfast. The button says where, so
+      // the one tap is never a surprise; Ajuster picks another slot for once.
+      meal.default_for_slot
+        ? el("button", { type: "button", class: "primary", onclick: () => logMeal(meal, meal.default_for_slot, state) }, `Loguer ${slotPhrase(meal.default_for_slot)}`)
+        : el("button", { type: "button", class: "primary", onclick: () => logMeal(meal, slotInput.value, state) }, "Loguer"),
     ),
   ))));
   return card;
@@ -143,7 +153,7 @@ async function mealsCard(slotInput, state, refresh) {
 
 async function logMeal(meal, slot, state, overrides) {
   const result = await api("log_meal", { meal: meal.id, log_date: state.date, slot, ...(overrides ? { overrides } : {}) });
-  if (result.ok) toast(`${meal.name} ajouté — ${kcal(result.totals.kcal)}`);
+  if (result.ok) toastLogged(`${meal.name} ajouté — ${kcal(result.totals.kcal)} ${slotPhrase(slot)}`, result.entries);
   else toast(result.error);
   return result;
 }
@@ -155,7 +165,7 @@ function adjustMeal(meal, slotInput, state) {
     fields: [
       el("p", { class: "muted" }, "Mettez 0 pour retirer un ingrédient aujourd'hui."),
       ...meal.items.map((item, index) => field(`${item.name} (g)`, numberInput(`g${index}`, { value: item.grams, max: 5000, required: true }))),
-      field("Repas", slotSelect("adjust-slot", slotInput.value)),
+      field("Repas", slotSelect("adjust-slot", meal.default_for_slot ?? slotInput.value)),
     ],
     onSubmit: async (data) => {
       const overrides = meal.items
@@ -200,7 +210,7 @@ function estimateCard(slotInput, state) {
     }
     error.textContent = "";
     form.reset();
-    toast(`Estimation ajoutée — ${kcal(entry.kcal)}`);
+    toastLogged(`Estimation ajoutée — ${kcal(entry.kcal)} ${slotPhrase(slotInput.value)}`, result.entries);
   });
   return el("section", { class: "card", "aria-labelledby": "add-estimate-h" },
     el("h2", { id: "add-estimate-h" }, "Hors de la base : une estimation"),

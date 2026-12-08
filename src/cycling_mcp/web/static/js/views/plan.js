@@ -1,7 +1,7 @@
 // Estimer un repas: build a plate, see the subtraction, then log it or keep it.
 // Every number comes from `estimate_items` on the server; nothing is summed here.
 import {
-  api, el, field, kcal, macroLine, num0, openForm, problem, slotSelect, toast,
+  api, el, field, kcal, macroLine, num0, openForm, problem, slotPhrase, slotSelect, toast, toastLogged,
 } from "../ui.js";
 
 /** The draft plate survives navigation within the page, not a reload. */
@@ -137,7 +137,10 @@ async function logPlate(state, slot, refresh) {
   const result = await api("log_food", { entries: items, log_date: state.date, slot });
   const message = problem(result);
   if (message && !result.logged) return toast(message);
-  toast(`${result.logged} aliment(s) logué(s)${message ? ` — refusé : ${message}` : ""}`);
+  toastLogged(
+    `${result.logged} aliment(s) logué(s) ${slotPhrase(slot)}${message ? ` — refusé : ${message}` : ""}`,
+    result.entries,
+  );
   draft.rows = [{ name: "", grams: "" }];
   location.hash = "#/aujourdhui";
 }

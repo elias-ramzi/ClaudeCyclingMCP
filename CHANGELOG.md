@@ -16,7 +16,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and drives this package's own MCP server, restricted to its nutrition tools. Localhost by
   default; `--lan` serves the home network behind a token. No build step: native `<dialog>`,
   popover, View Transitions, `:user-invalid`, `light-dark()`, following Chrome's
-  modern-web-guidance. See [docs/web.md](docs/web.md).
+  modern-web-guidance. See [docs/web.md](docs/web.md). Every log from the page says which meal it
+  went to and can be undone — the toast's *Annuler*, or Ctrl/⌘+Z outside a text field — by
+  deleting exactly the entries it created. A saved meal logs to its own slot, and its button says
+  which.
 - **`estimate_meal` tool / `nutrition.estimate_items`.** Previews a plate in `log_food`'s entry
   shape through the same `_entry_row`, without writing: per-item macros, totals, refused items
   under `unresolved` with `log_food`'s own message, and with a date the remainder before and

@@ -1,5 +1,5 @@
 // Cuisine — the shell: routing, the shown date, the weigh-in, and the chat.
-import { addDays, api, dayTitle, todayIso, toast, wireValidation, numberOf, announce, onDialogOpen, num1 } from "./ui.js";
+import { addDays, api, dayTitle, todayIso, toast, wireValidation, numberOf, announce, onDialogOpen, num1, runUndo } from "./ui.js";
 import { renderToday } from "./views/today.js";
 import { renderAdd } from "./views/add.js";
 import { renderPlan } from "./views/plan.js";
@@ -156,6 +156,22 @@ function lightDismissFallback() {
   }
 }
 
+/**
+ * Ctrl+Z (⌘Z on a Mac) undoes the last thing logged, the same as the toast's
+ * Annuler button. Inside a text field it is left to the browser, which undoes
+ * the typing — taking that away would be the surprise.
+ */
+function initUndo() {
+  document.addEventListener("keydown", (event) => {
+    if (event.key.toLowerCase() !== "z" || !(event.ctrlKey || event.metaKey) || event.shiftKey || event.altKey) return;
+    if (event.target.closest?.("input, textarea, select, [contenteditable]")) return;
+    event.preventDefault();
+    runUndo();
+  });
+  // An undo deleted entries: whatever is on screen may be showing them.
+  document.addEventListener("cuisine:changed", () => refresh());
+}
+
 function initServiceWorker() {
   // Service workers need a secure context: localhost or HTTPS. Over plain HTTP
   // on the LAN the app still works, it just cannot be installed or cache its shell.
@@ -168,6 +184,7 @@ lightDismissFallback();
 initDateNav();
 initWeight();
 initChat({ state, refresh });
+initUndo();
 initServiceWorker();
 addEventListener("hashchange", () => navigate(routeFromHash()));
 addEventListener("online", () => refresh());

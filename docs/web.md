@@ -15,11 +15,15 @@ claude-cycling-web --lan        # the home network too, behind a token (URL + QR
 | View | |
 |---|---|
 | **Jour** | What is left today (kcal, protein, fibre) against the day's targets, and every entry by meal slot, editable. If the day has no targets yet, it computes them (`suggest_targets`) and shows the working before you confirm. |
-| **Ajouter** | Search the food base and log a quantity, with a live preview of what remains after it; log a saved meal in one tap, or adjust its quantities first; or log a free estimate for food outside the base (flagged as approximate, never priced). |
+| **Ajouter** | Search the food base and log a quantity, with a live preview of what remains after it; log a saved meal in one tap — to its own slot when it has one, which the button names — or adjust its quantities or slot first; or log a free estimate for food outside the base (flagged as approximate, never priced). |
 | **Estimer** | Build a plate, line by line. The server totals it (`estimate_items`) and shows *reste → ce repas → après*. Log it, save it as a meal, or hand it to the coach. Saved meals are listed by how well they fit what remains. |
 | **Semaine** | The weekly averages against target (days with nothing logged are left out, not counted as zero), day by day, the weight trend and the active goal. |
 | **Aliments** | The food base and saved meals: add, edit, delete. A food that a logged day or a saved meal uses cannot be deleted, and the refusal says so. |
 | **Coach** | A chat on every screen: "what can I eat tonight?", "I had a croissant", "plan my dinner". It follows the [nutrition skill](../.claude/skills/nutrition/SKILL.md) and calls the tools itself, so what it logs shows up on the page. |
+
+**Every log can be undone.** The toast after a log says which meal it went to and carries
+*Annuler*; Ctrl+Z (⌘Z) does the same outside a text field. It deletes exactly the entries that log
+created, by id, so nothing logged before or since is touched. One level, for ten minutes.
 
 **Every number comes from the server.** The page never adds food up. A plate is previewed by
 `estimate_items`, which goes through the same code as `log_food`, so the preview and the logged

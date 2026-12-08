@@ -184,6 +184,15 @@ def test_security_headers_are_on_every_response(client):
     assert response.headers["x-content-type-options"] == "nosniff"
 
 
+def test_assets_are_revalidated_so_an_update_reaches_the_browser(client):
+    # Without a Cache-Control, a browser guesses a freshness lifetime from
+    # Last-Modified and keeps running yesterday's JS after an update.
+    for path in ("/js/ui.js", "/app.css", "/sw.js"):
+        assert client.get(path).headers["cache-control"] == "no-cache", path
+    # A response that sets its own policy keeps it, not a second header beside it.
+    assert client.get("/").headers.get_list("cache-control") == ["no-cache"]
+
+
 def test_the_page_and_its_assets_are_served(client):
     assert "Cuisine" in client.get("/").text
     assert client.get("/js/main.js").status_code == 200

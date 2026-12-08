@@ -224,6 +224,12 @@ class Guard:
         async def with_headers(message):
             if message["type"] == "http.response.start":
                 headers = message.setdefault("headers", [])
+                if not any(key.lower() == b"cache-control" for key, _ in headers):
+                    # StaticFiles sends Last-Modified and no Cache-Control, so a
+                    # browser guesses a freshness lifetime and keeps running the
+                    # old JS after an update, even across reloads. `no-cache`
+                    # revalidates every time: an unchanged file costs a 304.
+                    headers.append((b"cache-control", b"no-cache"))
                 for key, value in {
                     "content-security-policy": CSP,
                     "x-content-type-options": "nosniff",
