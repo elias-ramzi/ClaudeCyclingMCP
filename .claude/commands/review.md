@@ -15,7 +15,7 @@ verdict, changing nothing.
 1. **Scope.** Resolve the target: a number is a GitHub PR (`gh pr view` for the
    description and its base branch, `gh pr diff` for the diff — check out the branch if
    `--fix`); a branch name diffs against its base (a PR's base if there is one, else
-   `origin/dev`, the integration branch, falling back to `origin/main`); no target means
+   `origin/main`); no target means
    the current branch vs that same base, plus any uncommitted changes. Assemble the
    _stated intent_ — PR description, commit messages, linked issues, `CHANGELOG.md`
    entry — and read enough of the surrounding code to know what the diff plugs into.

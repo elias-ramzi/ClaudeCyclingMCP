@@ -24,6 +24,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Work lands directly on `main`.** The `dev` integration branch is retired: the
+  `only-dev-into-main.yml` gate and the `back-merge.yml` sync are removed, and `main` no longer
+  requires a pull request. CI still runs on every push. See
+  [docs/versioning.md](docs/versioning.md#branch-protection).
+
 - **Schema v9**: two statements. `activities.cleared_channels_json` (nullable; the durable clear's
   record, `{channel: value_that_was_cleared}` — bookkeeping, in no response), and a backfill of
   `events.pre_result_status = 'upcoming'` on a v8 row that is `completed`, holds a finish time, a

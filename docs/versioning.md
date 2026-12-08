@@ -48,8 +48,8 @@ does not need bumping by hand.
 
 ## Cutting a release
 
-Releases merge from `dev` into `main` — a required CI gate (`only-dev-into-main.yml`) rejects a PR
-into `main` from any other branch.
+Work lands directly on `main` while the project is moving fast; there is no integration branch. A
+release is a commit on `main` plus a tag.
 
 1. **Finish the changelog.** Move everything under `## [Unreleased]` in
    [CHANGELOG.md](../CHANGELOG.md) into a new `## [X.Y.Z] - YYYY-MM-DD` heading, leave an empty
@@ -62,8 +62,8 @@ into `main` from any other branch.
    ruff check . && ruff format --check . && pytest
    ```
 
-4. **Open a PR from `dev` into `main`** titled `Release X.Y.Z`.
-5. **After merge, tag `main`** as `vX.Y.Z` and push the tag:
+4. **Commit to `main`** as `Release X.Y.Z` and push; wait for CI to go green on that commit.
+5. **Tag that commit** as `vX.Y.Z` and push the tag:
 
    ```bash
    git checkout main && git pull && git tag v0.1.0 && git push --tags
@@ -86,26 +86,10 @@ Connect, no long-lived API token in repository secrets. It needs a one-time setu
 Nothing else is stored anywhere. If you would rather use an API token, swap the `id-token: write`
 permission for a `PYPI_API_TOKEN` secret and pass `password:` to the publish action.
 
-## Keeping `dev` a superset of `main`
+## Branch protection
 
-Merging the release PR adds a merge commit to `main` that `dev` lacks. With "require branches to be
-up to date" on `main`, that one commit leaves the *next* release PR flagged `BEHIND` and
-unmergeable, even though `dev` already holds all of `main`'s content. `back-merge.yml` pushes the
-merge straight to `dev` after every push to `main`, so the gap never accumulates.
+`main` takes direct pushes. Its protection only blocks force-pushes and deletion; CI (`ci.yml`)
+runs on every push and pull request but is not a merge gate. Nothing else is required.
 
-It pushes rather than opening a pull request deliberately: creating a PR from a workflow requires
-the repository setting **Allow GitHub Actions to create and approve pull requests**, which is off by
-default — without it the job fails with `GitHub Actions is not permitted to create or approve pull
-requests`. A direct push needs only `contents: write`. If `dev` is ever protected, either exempt
-this workflow or switch back to the PR route and enable that setting.
-
-## Branch protection to configure
-
-The workflows enforce policy only if GitHub is set to require them. On `main`:
-
-- Require a pull request before merging.
-- Require status checks to pass: `Lint, format, test (ubuntu-latest, 3.12)` and
-  `Only dev can merge into main`.
-- Require branches to be up to date before merging.
-
-These are repository settings, not files, so they are not applied by cloning this repo.
+These are repository settings, not files, so they are not applied by cloning this repo. When the
+project settles, reintroduce a required PR and required `Lint, format, test` checks on `main`.

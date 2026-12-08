@@ -2,7 +2,7 @@ export const meta = {
   name: 'fix-review-round',
   description: 'Fix one review round: fable plans, sonnet implements, opus verifies, fable signs off',
   whenToUse:
-    'After a review round is posted on the PR: Workflow({name: "fix-review-round", args: {review: "<comment URL>"}}). Optional args: {max_attempts: 2, commit: true}. Batches run sequentially (shared files), so wall-clock is the sum of batches.',
+    'After a review round is posted on the PR: Workflow({name: "fix-review-round", args: {review: "<comment URL>", pr: <number>}}). Optional args: {branch: "main", max_attempts: 2, commit: true}. Batches run sequentially (shared files), so wall-clock is the sum of batches.',
   phases: [
     { title: 'Plan', detail: 'fable reads the review and batches the findings into coherent fixes', model: 'fable' },
     { title: 'Implement', detail: 'sonnet fixes one batch at a time, tests first', model: 'sonnet' },
@@ -18,8 +18,9 @@ const MAX_ATTEMPTS = (args && args.max_attempts) || 2
 const COMMIT = args && args.commit === false ? false : true
 
 const REPO = '/Users/elias/ClaudeCyclingMCP'
-const BRANCH = (args && args.branch) || 'dev'
-const PR = (args && args.pr) || 10
+const BRANCH = (args && args.branch) || 'main'
+const PR = args && args.pr
+if (!PR) throw new Error('pass args.pr: the PR number the review was posted on')
 const HOUSE = `
 Repo: ${REPO}, branch ${BRANCH} (PR #${PR}). Read CLAUDE.md first; its rules are load-bearing:
 a null is never folded to zero and a placeholder zero is never compared as a measurement;

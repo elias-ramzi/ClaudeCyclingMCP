@@ -27,8 +27,8 @@ CI runs the same gate on ubuntu, windows and macOS, plus Python 3.10 and 3.13 on
 
 1. **Open an issue first** for anything non-trivial, so the approach can be agreed before you invest
    time.
-2. **Branch off `dev`**, not `main` — `main` only accepts PRs from `dev` (enforced by CI). Keep the
-   change focused: one logical change per PR.
+2. **Branch off `main`** and open the PR against `main`. Keep the change focused: one logical change
+   per PR.
 3. **Add or update tests.** The offline suite needs no network and no credentials.
 4. **Update the docs** when you change the spec format, a tool, or behaviour.
 5. **Add a CHANGELOG entry** under `## [Unreleased]`.
