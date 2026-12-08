@@ -12,6 +12,7 @@ talks it into reading a file should find no tool to do it with.
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from collections.abc import AsyncIterator
@@ -179,12 +180,30 @@ def tool_result_event(name: str, content: Any, is_error: bool) -> dict[str, Any]
     refusal comes back as `ok: false` inside a successful tool call, so the tool
     error flag alone would call a refused log a success.
     """
-    text = _result_text(content)
-    ok = not is_error and '"ok": true' in text
+    ok = not is_error and _reported_ok(_result_text(content))
     event: dict[str, Any] = {"type": "tool_result", "name": name, "ok": ok}
     if ok and name in WRITE_TOOLS:
         event["refresh"] = True
     return event
+
+
+def _reported_ok(text: str) -> bool:
+    """Whether the tool's own result says `ok: true`.
+
+    The CLI wraps a tool's string return as structured output, so what arrives is
+    `{"result": "<the JSON string>"}` — an escaped copy in which a plain substring
+    search for `"ok": true` never matches. Unwrap, then read the flag.
+    """
+    try:
+        value: Any = json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        return False
+    if isinstance(value, dict) and isinstance(value.get("result"), str):
+        try:
+            value = json.loads(value["result"])
+        except json.JSONDecodeError:
+            return False
+    return isinstance(value, dict) and value.get("ok") is True
 
 
 def _result_text(content: Any) -> str:

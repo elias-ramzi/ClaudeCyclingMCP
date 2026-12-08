@@ -301,3 +301,22 @@ def test_a_successful_write_asks_the_page_to_refresh():
     refused = tool_result_event("log_food", '{"ok": false, "error": "no"}', False)
     assert refused["ok"] is False and "refresh" not in refused
     assert set(WRITE_TOOLS) >= {"log_food", "log_meal", "delete_log_entry"}
+
+
+def test_a_tool_result_wrapped_as_structured_output_is_read_through():
+    """What the CLI actually delivers: the tool's JSON string inside `{"result": ...}`,
+    escaped, so a substring search for `"ok": true` never matched and every tool
+    call was shown as failed."""
+    inner = json.dumps({"ok": True, "logged": 1}, indent=2)
+    wrapped = json.dumps({"result": inner})
+    assert tool_result_event("log_food", wrapped, False) == {
+        "type": "tool_result",
+        "name": "log_food",
+        "ok": True,
+        "refresh": True,
+    }
+    refused = json.dumps({"result": json.dumps({"ok": False, "error": "no"})})
+    assert tool_result_event("log_food", refused, False)["ok"] is False
+    as_blocks = [{"type": "text", "text": wrapped}]
+    assert tool_result_event("day_summary", as_blocks, False)["ok"] is True
+    assert tool_result_event("day_summary", "not json", False)["ok"] is False
