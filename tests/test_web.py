@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
+import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -23,6 +26,7 @@ from cycling_mcp.web.app import CSP, OPERATIONS, Settings, create_app
 from cycling_mcp.web.chat import (
     ALLOWED_TOOLS,
     WRITE_TOOLS,
+    build_options,
     system_prompt,
     tool_result_event,
 )
@@ -296,6 +300,32 @@ def test_the_chat_may_only_use_this_servers_nutrition_tools():
     registered = getattr(server.app, "_tool_manager", None)
     if registered is not None:
         assert names <= {tool.name for tool in registered.list_tools()}
+
+
+def test_the_chat_runs_this_copy_of_the_package(tmp_path, monkeypatch):
+    # The page and the coach must agree, so the coach's server cannot be whichever
+    # cycling_mcp happens to be installed. Asked from another directory, with the
+    # relative PYTHONPATH a checkout is run with.
+    pytest.importorskip("claude_agent_sdk")
+    monkeypatch.setenv("PYTHONPATH", "src")
+    spec = build_options(None, "2026-08-24").mcp_servers["cycling"]
+    found = subprocess.run(
+        [spec["command"], "-c", "import cycling_mcp; print(cycling_mcp.__file__)"],
+        env={**os.environ, **spec["env"]},
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert Path(found.stdout.strip()) == Path(server.__file__).with_name("__init__.py")
+
+
+def test_the_shell_the_service_worker_caches_is_the_shell_there_is():
+    # A listed file that is gone makes the install fail, silently; one missing
+    # from the list makes the app open offline without it.
+    static = Path(server.__file__).parent / "web" / "static"
+    listed = set(re.findall(r'"(js/[^"]+\.js)"', (static / "sw.js").read_text()))
+    assert listed == {str(path.relative_to(static)) for path in static.glob("js/**/*.js")}
 
 
 def test_the_chat_prompt_is_the_nutrition_skill_plus_the_date():

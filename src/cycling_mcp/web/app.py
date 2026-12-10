@@ -41,6 +41,7 @@ OPERATIONS: dict[str, Callable[..., dict]] = {
     "edit_log_entry": nutrition.edit_log_entry,
     "delete_log_entry": nutrition.delete_log_entry,
     "search_ingredients": nutrition.search_ingredients,
+    "recent_foods": nutrition.recent_foods,
     "add_ingredients": nutrition.add_ingredients,
     "update_ingredient": nutrition.update_ingredient,
     "delete_ingredient": nutrition.delete_ingredient,

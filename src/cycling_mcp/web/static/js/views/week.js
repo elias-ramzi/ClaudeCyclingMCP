@@ -1,88 +1,100 @@
 // Semaine: the week is where the deficit is judged, never a single day.
-import { addDays, api, el, kcal, mondayOf, num0, num1, shortDay, DAY_TYPES } from "../ui.js";
+import {
+  DAY_TYPES, addDays, api, dateLabel, el, kcal, mondayOf, num0, num1, rangeLabel, shortDay, todayIso, weighButton,
+} from "../ui.js";
 
 export async function renderWeek(root, { state, setDate }) {
-  const start = mondayOf(state.date);
+  const start = state.week;
   const end = addDays(start, 6);
   const [week, goal] = await Promise.all([api("week_summary", { start, end }), api("get_goal")]);
+  if (start !== state.week) return; // stepped to another week while this one loaded
+  const thisWeek = mondayOf(todayIso());
+  document.getElementById("h-semaine").textContent =
+    start === thisWeek ? "Cette semaine" : start === addDays(thisWeek, -7) ? "Semaine dernière" : `Semaine du ${dateLabel(start)}`;
+  document.getElementById("week-sub").textContent = rangeLabel(start, end);
   if (!week.ok) {
     root.replaceChildren(el("p", { class: "note warn" }, week.error));
     return;
   }
-  const nav = el("div", { class: "row" },
-    el("button", { type: "button", onclick: () => setDate(addDays(start, -7)) }, "‹ Semaine précédente"),
-    el("button", { type: "button", onclick: () => setDate(addDays(start, 7)) }, "Semaine suivante ›"),
+  root.className = "columns";
+  root.replaceChildren(
+    averagesCard(week),
+    el("div", { class: "main-column" }, daysCard(week, setDate)),
+    weightCard(week, goal),
   );
-  root.replaceChildren(nav, averagesCard(week), daysCard(week, setDate), weightCard(week, goal));
 }
 
 function averagesCard(week) {
   const a = week.averages ?? {};
-  const line = (label, value, target, diff, unit) =>
-    el("li", {}, el("strong", {}, label), " ", el("span", { class: "num" },
-      `${num0(value)} ${unit}/jour`,
-      target != null ? ` · objectif ${num0(target)} (${diff > 0 ? "+" : ""}${num0(diff)})` : "",
-    ));
-  return el("section", { class: "card", "aria-labelledby": "week-avg-h" },
-    el("header", {},
-      el("h2", { id: "week-avg-h" }, "Moyennes"),
-      el("span", { class: "muted" }, `${a.logged_days ?? 0} jour(s) logué(s) sur ${a.days_in_range ?? 7}`),
-    ),
-    a.logged_days
-      ? el("ul", { role: "list", class: "stack" },
-          line("Calories", a.kcal_per_day, a.target_kcal_per_day, a.kcal_vs_target_per_day, "kcal"),
-          line("Protéines", a.protein_g_per_day, a.target_protein_g_per_day, a.protein_g_vs_target_per_day, "g"),
-          line("Fibres", a.fiber_g_per_day, a.target_fiber_g_per_day, a.fiber_g_vs_target_per_day, "g"),
-        )
-      : el("p", { class: "muted" }, "Rien de logué cette semaine."),
-    week.unlogged_note ? el("p", { class: "note" }, "Les jours sans rien de logué sont exclus des moyennes, pas comptés à zéro.") : "",
-    week.cost?.total ? el("p", { class: "muted num" }, `Coût : ${num1(week.cost.total)} €`) : "",
+  const card = el("section", { class: "card", "aria-labelledby": "week-avg-h" }, el("h2", { id: "week-avg-h" }, "Moyenne par jour"));
+  if (!a.logged_days) {
+    card.append(el("p", { class: "muted" }, "Rien de noté cette semaine."));
+    return card;
+  }
+  const stat = (label, key, unit) => {
+    const target = a[`target_${key}_per_day`];
+    return el("div", { class: "stat" },
+      el("dt", {}, label),
+      el("dd", { class: "num" }, el("strong", {}, `${num0(a[`${key}_per_day`])} ${unit}`),
+        target != null ? el("span", { class: "muted" }, ` / ${num0(target)}`) : ""),
+    );
+  };
+  card.append(
+    el("dl", { class: "stats" }, stat("Calories", "kcal", "kcal"), stat("Protéines", "protein_g", "g"), stat("Fibres", "fiber_g", "g")),
+    // A day with nothing noted is left out of the mean, never counted as zero.
+    el("p", { class: "muted" }, `Sur ${a.logged_days === 1 ? "le seul jour noté" : `les ${a.logged_days} jours notés`}.`),
+    week.cost?.total ? el("p", { class: "muted num" }, `Coût connu : ${num1(week.cost.total)} €`) : "",
   );
+  return card;
 }
 
 function daysCard(week, setDate) {
+  const today = todayIso();
   const max = Math.max(1, ...week.days.map((d) => Math.max(d.totals?.kcal ?? 0, d.targets?.kcal ?? 0)));
+  const share = (value) => `${Math.round((value / max) * 1000) / 10}%`;
+  const hasTargets = week.days.some((day) => day.targets);
   return el("section", { class: "card", "aria-labelledby": "week-days-h" },
-    el("h2", { id: "week-days-h" }, "Jour par jour"),
-    el("div", { class: "week-days" }, week.days.map((day) => {
+    el("header", {},
+      el("h2", { id: "week-days-h" }, "Calories"),
+      hasTargets ? el("span", { class: "legend muted" }, el("span", { class: "tick", "aria-hidden": "true" }), "objectif") : "",
+    ),
+    el("ul", { class: "week-days", role: "list" }, week.days.map((day) => {
       const eaten = day.totals?.kcal;
       const target = day.targets?.kcal;
-      return el("button", {
+      const type = day.day_type && day.day_type !== "rest" ? DAY_TYPES[day.day_type] ?? day.day_type : "";
+      const spoken = day.logged ? kcal(eaten) : "rien de noté";
+      return el("li", {}, el("button", {
         type: "button",
-        class: `week-day result${day.logged ? "" : " unlogged"}`,
+        class: `week-day${day.date === today ? " today" : ""}`,
         onclick: () => { setDate(day.date); location.hash = "#/aujourdhui"; },
-        "aria-label": `${shortDay(day.date)} : ${day.logged ? kcal(eaten) : "rien de logué"}${target ? `, objectif ${kcal(target)}` : ""}`,
+        "aria-label": `${shortDay(day.date)}${type ? `, ${type}` : ""} : ${spoken}${target ? `, objectif ${kcal(target)}` : ""}`,
       },
-        el("span", {}, shortDay(day.date), el("br"), el("span", { class: "muted" }, DAY_TYPES[day.day_type] ?? day.day_type ?? "")),
-        el("span", { class: "bar", "aria-hidden": "true" }, el("span", { style: { "--w": `${Math.round(((eaten ?? 0) / max) * 100)}%` } })),
-        el("span", { class: "num" }, day.logged ? num0(eaten) : "—", target ? el("span", { class: "muted" }, ` / ${num0(target)}`) : ""),
-      );
+        el("span", {}, shortDay(day.date), type ? el("span", { class: "muted" }, type) : ""),
+        el("span", { class: "bar", "aria-hidden": "true" },
+          day.logged ? el("span", { class: "fill", style: { "--w": share(eaten) } }) : "",
+          target ? el("span", { class: "tick", style: { "--at": share(target) } }) : "",
+        ),
+        el("span", { class: "num" }, day.logged ? num0(eaten) : ""),
+      ));
     })),
   );
 }
 
 function weightCard(week, goal) {
-  const trend = week.weight_trend ?? {};
-  const children = [el("h2", { id: "week-weight-h" }, "Poids")];
-  if (goal.ok && goal.current_weight) {
-    children.push(el("p", { class: "num" }, `Dernière pesée : ${num1(goal.current_weight.value_kg)} kg (${goal.current_weight.effective_date})`));
-  }
-  if (trend.trend) {
-    const t = trend.trend;
-    children.push(el("p", { class: "num" }, Object.entries(t)
-      .filter(([, v]) => typeof v === "number")
-      .map(([k, v]) => `${k.replaceAll("_", " ")} : ${num1(v)}`)
-      .join(" · ")));
-  }
-  if (trend.note) children.push(el("p", { class: "note" }, trend.note));
+  const weight = goal.ok ? goal.current_weight : null;
   const active = goal.ok ? goal.active : null;
-  if (active) {
-    children.push(el("p", {},
-      el("strong", {}, "Objectif : "),
-      `${active.goal_type}${active.target_weight_kg ? ` → ${num1(active.target_weight_kg)} kg` : ""}`,
-      active.rate_kg_per_week ? ` à ${num1(active.rate_kg_per_week)} kg/semaine` : "",
-    ));
-  }
-  children.push(el("button", { type: "button", command: "show-modal", commandfor: "weight-dialog" }, "Nouvelle pesée"));
-  return el("section", { class: "card", "aria-labelledby": "week-weight-h" }, children);
+  const perWeek = week.weight_trend?.kg_per_week;
+  const aims = [];
+  if (active?.milestone_weight_kg && goal.to_milestone_kg > 0) aims.push(`palier ${num1(active.milestone_weight_kg)} kg`);
+  if (active?.target_weight_kg) aims.push(`objectif ${num1(active.target_weight_kg)} kg`);
+  return el("section", { class: "card weigh", "aria-label": "Poids" },
+    el("div", {},
+      weight
+        ? el("p", {}, el("strong", { class: "num" }, `${num1(weight.value_kg)} kg`), el("span", { class: "muted" }, ` le ${dateLabel(weight.effective_date)}`))
+        : el("p", { class: "muted" }, "Pas encore de pesée"),
+      aims.length ? el("p", { class: "muted num" }, aims.join(", ").replace(/^./, (c) => c.toUpperCase())) : "",
+      perWeek != null ? el("p", { class: "muted num" }, `${perWeek > 0 ? "+" : perWeek < 0 ? "−" : ""}${num1(Math.abs(perWeek))} kg par semaine`) : "",
+    ),
+    weighButton(),
+  );
 }

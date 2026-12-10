@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
-  <meta name="theme-color" content="#f6f3ee" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#191a17" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f5f4ef" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#141613" media="(prefers-color-scheme: dark)">
   <title>Cuisine</title>
   <link rel="manifest" href="manifest.webmanifest" crossorigin="use-credentials">
   <link rel="icon" href="icon.svg" type="image/svg+xml">
@@ -14,67 +14,97 @@
   <script type="module" src="js/main.js"></script>
 </head>
 <body>
+  <!-- One stroke icon set, drawn on a 24-unit grid; see icon() in js/ui.js. -->
+  <svg hidden aria-hidden="true">
+    <symbol id="i-day" viewBox="0 0 24 24"><path d="M4 3v6a3 3 0 0 0 6 0V3M7 3v18M17 3c-2 1.5-3 4-3 7v3h3m0-10v18"/></symbol>
+    <symbol id="i-week" viewBox="0 0 24 24"><path d="M5 20v-7M12 20V5M19 20v-10"/></symbol>
+    <symbol id="i-foods" viewBox="0 0 24 24"><path d="M12 8c-2-2-7-2-7 4 0 5 3 9 5 9 1 0 1-.5 2-.5s1 .5 2 .5c2 0 5-4 5-9 0-6-5-6-7-4Zm0 0c0-2 1-4 3-5"/></symbol>
+    <symbol id="i-coach" viewBox="0 0 24 24"><path d="M20 12a7.5 7.5 0 0 1-7.5 7.5c-1.4 0-2.7-.3-3.8-.9L4 20l1.4-4.2A7.5 7.5 0 1 1 20 12Z"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="i-prev" viewBox="0 0 24 24"><path d="m14.5 5-7 7 7 7"/></symbol>
+    <symbol id="i-next" viewBox="0 0 24 24"><path d="m9.5 5 7 7-7 7"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><path d="M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14Zm5-2 4.5 4.5"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></symbol>
+  </svg>
+
   <a class="skip-link" href="#main">Aller au contenu</a>
 
-  <header class="app-header">
-    <div class="date-nav" aria-label="Jour affiché" role="group">
-      <button type="button" class="icon-button" data-day-step="-1" aria-label="Jour précédent">‹</button>
-      <button type="button" class="date-label" id="date-label" data-go-today>Aujourd'hui</button>
-      <button type="button" class="icon-button" data-day-step="1" aria-label="Jour suivant">›</button>
-    </div>
-    <button type="button" class="chip-button" command="show-modal" commandfor="weight-dialog">
-      Pesée
+  <!-- A bar at the bottom on a phone, at the top on a wide screen. -->
+  <nav class="nav" aria-label="Sections">
+    <span class="brand" aria-hidden="true">Cuisine</span>
+    <a href="#/aujourdhui" data-route="aujourdhui"><svg class="icon" aria-hidden="true"><use href="#i-day"/></svg>Jour</a>
+    <a href="#/semaine" data-route="semaine"><svg class="icon" aria-hidden="true"><use href="#i-week"/></svg>Semaine</a>
+    <a href="#/aliments" data-route="aliments"><svg class="icon" aria-hidden="true"><use href="#i-foods"/></svg>Aliments</a>
+    <button type="button" class="nav-coach" command="show-modal" commandfor="coach-dialog">
+      <svg class="icon" aria-hidden="true"><use href="#i-coach"/></svg>Coach
     </button>
-  </header>
+  </nav>
 
   <main id="main">
     <section data-view="aujourdhui" aria-labelledby="h-aujourdhui" hidden>
-      <h1 id="h-aujourdhui" tabindex="-1">Aujourd'hui</h1>
-      <div data-slot="body"></div>
-    </section>
-    <section data-view="ajouter" aria-labelledby="h-ajouter" hidden>
-      <h1 id="h-ajouter" tabindex="-1">Ajouter</h1>
-      <div data-slot="body"></div>
-    </section>
-    <section data-view="diner" aria-labelledby="h-diner" hidden>
-      <h1 id="h-diner" tabindex="-1">Estimer un repas</h1>
+      <header class="view-header">
+        <button type="button" class="icon-button" data-day-step="-1" aria-label="Jour précédent"><svg class="icon" aria-hidden="true"><use href="#i-prev"/></svg></button>
+        <div>
+          <h1 id="h-aujourdhui" tabindex="-1">Aujourd'hui</h1>
+          <p id="day-sub"></p>
+        </div>
+        <button type="button" class="icon-button" data-day-step="1" aria-label="Jour suivant"><svg class="icon" aria-hidden="true"><use href="#i-next"/></svg></button>
+        <button type="button" class="link-button" data-go-today hidden>Aujourd'hui</button>
+      </header>
       <div data-slot="body"></div>
     </section>
     <section data-view="semaine" aria-labelledby="h-semaine" hidden>
-      <h1 id="h-semaine" tabindex="-1">Semaine</h1>
+      <header class="view-header">
+        <button type="button" class="icon-button" data-week-step="-1" aria-label="Semaine précédente"><svg class="icon" aria-hidden="true"><use href="#i-prev"/></svg></button>
+        <div>
+          <h1 id="h-semaine" tabindex="-1">Cette semaine</h1>
+          <p id="week-sub"></p>
+        </div>
+        <button type="button" class="icon-button" data-week-step="1" aria-label="Semaine suivante"><svg class="icon" aria-hidden="true"><use href="#i-next"/></svg></button>
+      </header>
       <div data-slot="body"></div>
     </section>
     <section data-view="aliments" aria-labelledby="h-aliments" hidden>
-      <h1 id="h-aliments" tabindex="-1">Aliments</h1>
+      <header class="view-header">
+        <div><h1 id="h-aliments" tabindex="-1">Aliments</h1></div>
+        <button type="button" class="primary" data-new-food>Nouvel aliment</button>
+      </header>
       <div data-slot="body"></div>
     </section>
   </main>
 
-  <nav class="tab-bar" aria-label="Sections">
-    <a href="#/aujourdhui" data-route="aujourdhui"><span aria-hidden="true">◐</span>Jour</a>
-    <a href="#/ajouter" data-route="ajouter"><span aria-hidden="true">＋</span>Ajouter</a>
-    <a href="#/diner" data-route="diner"><span aria-hidden="true">⚖</span>Estimer</a>
-    <a href="#/semaine" data-route="semaine"><span aria-hidden="true">▦</span>Semaine</a>
-    <a href="#/aliments" data-route="aliments"><span aria-hidden="true">☰</span>Aliments</a>
-  </nav>
+  <!-- Adding food: a sheet on a phone, a side panel on a wide screen. Nothing
+       is logged until the button at the bottom; see js/add.js. -->
+  <dialog id="add-dialog" class="sheet" aria-labelledby="add-title" closedby="any">
+    <header class="sheet-header">
+      <h1 id="add-title" tabindex="-1">Ajouter</h1>
+      <div data-slot="meal"></div>
+      <button type="button" class="icon-button" command="close" commandfor="add-dialog" aria-label="Fermer"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+    </header>
+    <div class="sheet-body">
+      <div class="search">
+        <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+        <input id="add-search" type="search" placeholder="Chercher un aliment ou un repas"
+          aria-label="Chercher un aliment ou un repas" autocomplete="off" enterkeyhint="search">
+      </div>
+      <div id="add-list"></div>
+    </div>
+    <footer class="plate" id="add-plate" aria-label="L'assiette" hidden></footer>
+  </dialog>
 
-  <button type="button" class="coach-fab" command="show-modal" commandfor="coach-dialog">
-    <span aria-hidden="true">✦</span> Coach
-  </button>
-
-  <!-- The coach chat: a sheet on a phone, a side panel on a wide screen. -->
   <dialog id="coach-dialog" class="sheet" aria-labelledby="coach-title" closedby="any">
     <header class="sheet-header">
       <h1 id="coach-title">Coach</h1>
-      <button type="button" class="link-button" data-chat-reset>Nouvelle conversation</button>
-      <button type="button" class="icon-button" command="close" commandfor="coach-dialog" aria-label="Fermer">✕</button>
+      <button type="button" class="link-button" data-chat-reset hidden>Recommencer</button>
+      <button type="button" class="icon-button" command="close" commandfor="coach-dialog" aria-label="Fermer"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
     </header>
     <div class="chat-log" id="chat-log" role="log" aria-live="polite" aria-relevant="additions"></div>
     <form class="chat-form" id="chat-form">
       <label for="chat-input" class="visually-hidden">Message au coach</label>
-      <textarea id="chat-input" rows="2" required
-        placeholder="Qu'est-ce que je peux manger ce soir ?"></textarea>
-      <button type="submit" class="primary">Envoyer</button>
+      <textarea id="chat-input" rows="1" placeholder="Écrire au coach"></textarea>
+      <button type="submit" class="primary icon-button" aria-label="Envoyer"><svg class="icon" aria-hidden="true"><use href="#i-send"/></svg></button>
     </form>
   </dialog>
 
@@ -85,7 +115,7 @@
         <label for="weight-kg">Poids (kg)</label>
         <input id="weight-kg" name="value_kg" type="number" inputmode="decimal" step="0.1"
           min="25" max="300" required autofocus data-error="weight-kg-error">
-        <span class="error-msg" id="weight-kg-error">Erreur : indiquez un poids entre 25 et 300 kg.</span>
+        <span class="error-msg" id="weight-kg-error">Indiquez un poids entre 25 et 300 kg.</span>
       </div>
       <div class="field">
         <label for="weight-date">Date</label>

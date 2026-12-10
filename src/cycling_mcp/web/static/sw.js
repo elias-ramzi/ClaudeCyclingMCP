@@ -1,7 +1,7 @@
 // Cuisine's service worker: it caches the app shell, never the data.
 // A food log read from a stale cache would show yesterday's remainder as today's,
 // so /api and /chat always go to the network, and fail visibly when offline.
-const VERSION = "cuisine-v1";
+const VERSION = "cuisine-v2";
 const SHELL = [
   "./",
   "app.css",
@@ -10,9 +10,8 @@ const SHELL = [
   "js/main.js",
   "js/ui.js",
   "js/chat.js",
+  "js/add.js",
   "js/views/today.js",
-  "js/views/add.js",
-  "js/views/plan.js",
   "js/views/week.js",
   "js/views/foods.js",
 ];

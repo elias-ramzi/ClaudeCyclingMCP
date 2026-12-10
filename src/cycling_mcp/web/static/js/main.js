@@ -1,45 +1,32 @@
-// Cuisine — the shell: routing, the shown date, the weigh-in, and the chat.
-import { addDays, api, dayTitle, todayIso, toast, wireValidation, numberOf, announce, onDialogOpen, num1, runUndo } from "./ui.js";
+// Cuisine — the shell: routing, the shown day and week, the weigh-in, and the panels.
+import {
+  addDays, announce, api, dayTitle, mondayOf, num1, numberOf, onDialogOpen, runUndo, toast, todayIso, wireValidation,
+} from "./ui.js";
 import { renderToday } from "./views/today.js";
-import { renderAdd } from "./views/add.js";
-import { renderPlan } from "./views/plan.js";
 import { renderWeek } from "./views/week.js";
 import { renderFoods } from "./views/foods.js";
+import { initAdd } from "./add.js";
 import { initChat } from "./chat.js";
 
-const VIEWS = {
-  aujourdhui: renderToday,
-  ajouter: renderAdd,
-  diner: renderPlan,
-  semaine: renderWeek,
-  aliments: renderFoods,
-};
+const VIEWS = { aujourdhui: renderToday, semaine: renderWeek, aliments: renderFoods };
 
-/** App state shared by the views. `date` is the day being looked at. */
-export const state = {
-  date: sessionStorageGet("cuisine.date") ?? todayIso(),
-  view: "aujourdhui",
-};
+/**
+ * App state shared by the views. `date` is the day being looked at and `week`
+ * the Monday of the week being looked at: browsing weeks must not move the day.
+ */
+export const state = { date: todayIso(), week: mondayOf(todayIso()), view: "aujourdhui" };
+/** The day "today" meant when the page last looked. See initDateNav. */
+let calendarDay = todayIso();
 
-function sessionStorageGet(key) {
-  try {
-    const value = sessionStorage.getItem(key);
-    // A date left over from yesterday's tab would open on the wrong day.
-    return value && value >= addDays(todayIso(), -60) ? value : null;
-  } catch {
-    return null;
-  }
+function showDate() {
+  document.getElementById("h-aujourdhui").textContent = dayTitle(state.date);
+  document.querySelector("[data-go-today]").hidden = state.date === todayIso();
 }
 
 export function setDate(iso) {
   state.date = iso;
-  try {
-    sessionStorage.setItem("cuisine.date", iso);
-  } catch {
-    /* storage may be unavailable; the date still works for this page */
-  }
-  document.getElementById("date-label").textContent = dayTitle(iso);
-  refresh();
+  showDate();
+  return refresh();
 }
 
 function sectionFor(view) {
@@ -49,10 +36,11 @@ function sectionFor(view) {
 /** Re-render the current view in place (after a write, a date change, the chat). */
 export async function refresh() {
   const section = sectionFor(state.view);
-  await VIEWS[state.view](section.querySelector('[data-slot="body"]'), { state, refresh, navigate, setDate });
+  await VIEWS[state.view](section.querySelector('[data-slot="body"]'), { state, refresh, setDate });
 }
 
-export function navigate(view, { focus = true } = {}) {
+/** Show a view. `first` is the page load: no animation, which would hold the day back, and no focus move. */
+export function navigate(view, { first = false } = {}) {
   if (!VIEWS[view]) view = "aujourdhui";
   const update = async () => {
     for (const section of document.querySelectorAll("[data-view]")) section.hidden = section.dataset.view !== view;
@@ -62,11 +50,13 @@ export function navigate(view, { focus = true } = {}) {
     }
     const changed = state.view !== view;
     state.view = view;
+    if (changed && view === "semaine") state.week = mondayOf(state.date);
     await refresh();
     if (changed) scrollTo({ top: 0 });
   };
-  const moveFocus = () => focus && sectionFor(view).querySelector("h1").focus({ preventScroll: true });
+  const moveFocus = () => !first && sectionFor(view).querySelector("h1").focus({ preventScroll: true });
   const animate =
+    !first &&
     document.startViewTransition &&
     !document.hidden &&
     !matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -88,11 +78,26 @@ function routeFromHash() {
 }
 
 function initDateNav() {
-  document.getElementById("date-label").textContent = dayTitle(state.date);
+  showDate();
   for (const button of document.querySelectorAll("[data-day-step]")) {
     button.addEventListener("click", () => setDate(addDays(state.date, Number(button.dataset.dayStep))));
   }
+  for (const button of document.querySelectorAll("[data-week-step]")) {
+    button.addEventListener("click", () => {
+      state.week = addDays(state.week, 7 * Number(button.dataset.weekStep));
+      refresh();
+    });
+  }
   document.querySelector("[data-go-today]").addEventListener("click", () => setDate(todayIso()));
+  // A tab left open overnight still shows yesterday, and the next breakfast would
+  // be logged there. If it was showing "today", keep it on today.
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden || calendarDay === todayIso()) return;
+    const followed = state.date === calendarDay;
+    calendarDay = todayIso();
+    if (followed) setDate(calendarDay);
+    else showDate();
+  });
 }
 
 function initWeight() {
@@ -103,7 +108,7 @@ function initWeight() {
   onDialogOpen(dialog, () => {
     form.reset();
     error.textContent = "";
-    form.elements.effective_date.value = state.date;
+    form.elements.effective_date.value = state.view === "aujourdhui" ? state.date : todayIso();
   });
   form.addEventListener("submit", async (event) => {
     if (event.submitter?.value !== "save") return; // Annuler: let method="dialog" close it.
@@ -183,9 +188,10 @@ invokerFallback();
 lightDismissFallback();
 initDateNav();
 initWeight();
+initAdd({ state, refresh });
 initChat({ state, refresh });
 initUndo();
 initServiceWorker();
 addEventListener("hashchange", () => navigate(routeFromHash()));
 addEventListener("online", () => refresh());
-navigate(routeFromHash(), { focus: false });
+navigate(routeFromHash(), { first: true });

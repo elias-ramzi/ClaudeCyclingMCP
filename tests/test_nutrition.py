@@ -759,6 +759,85 @@ def test_a_day_with_no_targets_says_so_instead_of_inventing_a_remainder(base):
     assert "suggest_targets" in summary["targets_note"]
 
 
+def test_targets_carry_to_the_days_after_until_new_ones_are_confirmed(athlete, base):
+    nutrition.confirm_targets("2026-08-24", kcal=2000, protein_g=150, fiber_g=30)
+    nutrition.log_food([{"ingredient": "skyr", "grams": 200}], log_date="2026-08-26")
+
+    summary = nutrition.day_summary("2026-08-26")
+    assert summary["target_source"] == "carried"
+    assert summary["targets"]["carried_from"] == "2026-08-24"
+    assert summary["targets"]["target_date"] == "2026-08-26"
+    assert summary["remaining"]["kcal"] == pytest.approx(2000 - 126)
+    # The preview subtracts from the same remainder, and nothing carries backwards.
+    preview = nutrition.estimate_items([{"ingredient": "skyr", "grams": 100}], "2026-08-26")
+    assert preview["remaining_after"]["kcal"] == pytest.approx(2000 - 126 - 63)
+    assert nutrition.day_summary("2026-08-23")["targets"] is None
+
+    nutrition.confirm_targets("2026-08-26", kcal=1900, protein_g=150, fiber_g=30)
+    assert nutrition.day_summary("2026-08-26")["target_source"] == "overridden"
+    assert nutrition.day_summary("2026-08-27")["targets"]["kcal"] == 1900
+
+
+def test_carrying_targets_stores_nothing(athlete):
+    nutrition.confirm_targets("2026-08-24")
+    nutrition.day_summary("2026-08-25")
+    nutrition.week_summary("2026-08-24", "2026-08-30")
+    with store.open_db() as conn:
+        dates = [row["target_date"] for row in conn.execute("SELECT * FROM daily_targets")]
+    assert dates == ["2026-08-24"]
+
+
+def test_a_race_target_does_not_carry_to_the_rest_day_after_it(athlete):
+    nutrition.confirm_targets("2026-08-24", kcal=2000, protein_g=150, fiber_g=30)
+    nutrition.confirm_targets(
+        "2026-08-25", kcal=3400, protein_g=150, fiber_g=20, day_type="race", note="la course"
+    )
+    after = nutrition.day_summary("2026-08-26")["targets"]
+    assert after["kcal"] == 2000
+    assert after["carried_from"] == "2026-08-24"
+
+
+def test_only_a_hard_day_target_stored_carries_nothing_to_a_rest_day(athlete):
+    nutrition.confirm_targets("2026-08-25", kcal=3400, protein_g=150, fiber_g=20, day_type="race")
+    assert nutrition.day_summary("2026-08-26")["targets"] is None
+
+
+def test_a_carried_target_on_a_race_day_asks_for_its_own(athlete):
+    nutrition.confirm_targets("2026-08-24", kcal=2000, protein_g=150, fiber_g=30)
+    coach.add_event(name="La Bisou", event_date="2026-08-30", priority="A")
+    race = nutrition.day_summary("2026-08-30")
+    assert race["day_type"] == "race"
+    assert "suggest_targets" in race["targets_note"]
+    assert "suggest_targets" not in nutrition.day_summary("2026-08-26")["targets_note"]
+
+
+def test_the_week_reads_the_same_carried_targets_as_the_day(athlete, base):
+    nutrition.confirm_targets("2026-08-20", kcal=2000, protein_g=150, fiber_g=30)
+    nutrition.log_food([{"ingredient": "skyr", "grams": 200}], log_date="2026-08-25")
+    week = nutrition.week_summary("2026-08-24", "2026-08-30")
+    for row in week["days"]:
+        assert row["targets"] == nutrition.day_summary(row["date"])["targets"]
+    assert week["averages"]["target_kcal_per_day"] == 2000
+
+
+def test_recent_foods_rank_by_use_with_the_last_amount(base):
+    nutrition.log_food([{"ingredient": "Cruesli", "grams": 40}], log_date="2026-08-24")
+    nutrition.log_food([{"ingredient": "skyr", "grams": 200}], log_date="2026-08-22")
+    nutrition.log_food([{"ingredient": "skyr", "grams": 150}], log_date="2026-08-23")
+    nutrition.log_food([{"label": "cantine", "kcal": 700}], log_date="2026-08-24")
+    foods = nutrition.recent_foods(until="2026-08-24")["foods"]
+    assert [(food["times"], food["last_grams"]) for food in foods] == [(2, 150), (1, 40)]
+    # Beyond the window, and before the log began, there is nothing to offer.
+    assert nutrition.recent_foods(until="2027-08-24")["foods"] == []
+    assert nutrition.recent_foods(until="0001-01-02")["foods"] == []
+
+
+def test_recent_foods_leave_out_what_came_from_a_saved_meal(base):
+    nutrition.save_meal("matin", [{"ingredient": "skyr", "grams": 200}])
+    nutrition.log_meal("matin", log_date="2026-08-24", slot="breakfast")
+    assert nutrition.recent_foods(until="2026-08-24")["foods"] == []
+
+
 def test_the_week_averages_only_the_days_that_were_logged(athlete, base):
     nutrition.confirm_targets(days=[{"date": "2026-08-24"}, {"date": "2026-08-25"}])
     nutrition.log_food([{"ingredient": "skyr", "grams": 200}], log_date="2026-08-24")

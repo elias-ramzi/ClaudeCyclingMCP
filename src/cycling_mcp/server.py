@@ -2309,6 +2309,13 @@ def day_summary(date: str | None = None) -> str:
 
     `training` carries what the training tables say about the date, which is
     where the day type came from.
+
+    A day nobody confirmed targets for is read against the last ones confirmed
+    before it: `target_source` is then `carried` and `targets.carried_from` says
+    which day they came from. A target set for a training day, a big session or
+    a race carries only to days of the same type. On a big session, a race or a
+    race eve, propose that day's own with `suggest_targets` rather than resting
+    on a carried one.
     """
     return _nutrition(nutrition.day_summary, date_str=date)
 

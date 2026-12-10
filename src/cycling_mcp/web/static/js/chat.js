@@ -12,8 +12,8 @@ const TOOL_LABELS = {
   get_goal: "lit l'objectif",
   suggest_targets: "calcule les objectifs",
   get_week: "lit l'entraînement",
-  log_food: "logue",
-  log_meal: "logue le repas",
+  log_food: "note",
+  log_meal: "note le repas",
   edit_log_entry: "corrige une entrée",
   delete_log_entry: "supprime une entrée",
   add_ingredients: "ajoute à la base",
@@ -22,6 +22,8 @@ const TOOL_LABELS = {
   confirm_targets: "enregistre les objectifs",
   log_weight: "enregistre la pesée",
 };
+
+const STARTERS = ["Qu'est-ce que je peux manger ce soir ?", "Où en est ma journée ?", "Comment se passe ma semaine ?"];
 
 const storeKey = (day) => `cuisine.chat.${day}`;
 
@@ -46,6 +48,7 @@ export function initChat({ state, refresh }) {
   const form = document.getElementById("chat-form");
   const input = document.getElementById("chat-input");
   const send = form.querySelector("button[type=submit]");
+  const reset = document.querySelector("[data-chat-reset]");
   // The chat follows the calendar day, not the day shown: "what can I eat
   // tonight" is always about today.
   let day = todayIso();
@@ -53,8 +56,13 @@ export function initChat({ state, refresh }) {
 
   const draw = () => {
     log.replaceChildren(...conversation.messages.map(renderMessage));
+    reset.hidden = !conversation.messages.length;
     if (!conversation.messages.length) {
-      log.append(el("p", { class: "muted" }, "Demandez ce qui rentre encore dans la journée, une idée de dîner, ou dites ce que vous avez mangé : le coach le logue."));
+      log.append(
+        el("p", { class: "muted" }, "Dites ce que vous avez mangé, le coach le note. Ou demandez-lui conseil :"),
+        el("div", { class: "starters" }, STARTERS.map((text) =>
+          el("button", { type: "button", onclick: () => { input.value = text; form.requestSubmit(); } }, text))),
+      );
     }
     log.scrollTop = log.scrollHeight;
   };
@@ -68,7 +76,7 @@ export function initChat({ state, refresh }) {
     input.focus();
   });
 
-  document.querySelector("[data-chat-reset]").addEventListener("click", () => {
+  reset.addEventListener("click", () => {
     conversation = { sessionId: null, messages: [] };
     save(day, conversation);
     draw();

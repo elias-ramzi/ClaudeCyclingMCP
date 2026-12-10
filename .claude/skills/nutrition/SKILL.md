@@ -85,7 +85,10 @@ things at a time, and store each answer as it arrives.
    `save_meal` with `default_for_slot`. Ask what else recurs — the standard
    work lunch, the post-ride plate.
 6. **First targets.** `suggest_targets` for today, show them the working, and
-   `confirm_targets` when they agree. Do not confirm on their behalf.
+   `confirm_targets` when they agree. Do not confirm on their behalf. They hold
+   for the days after until new ones are confirmed, so do not re-propose them
+   every morning: `target_source: carried` is a normal day, not a missing step.
+   On a big session, a race or a race eve, do propose that day's own.
 
 ## 2. The daily loop
 

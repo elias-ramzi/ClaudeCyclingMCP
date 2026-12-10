@@ -95,7 +95,13 @@ def chat_home() -> Path:
 def build_options(session_id: str | None, today: str):
     from claude_agent_sdk import ClaudeAgentOptions
 
-    env = {}
+    # The server must be this copy of the package. `python -m cycling_mcp` from the
+    # chat's own directory finds whichever one is installed, and with a checkout
+    # beside an install that was an older one: the coach answered "no targets
+    # today" next to a page showing them. Absolute, since the cwd differs.
+    package_root = str(Path(__file__).resolve().parents[2])
+    inherited = os.environ.get("PYTHONPATH")
+    env = {"PYTHONPATH": os.pathsep.join(filter(None, [package_root, inherited]))}
     if os.environ.get("CLAUDE_CYCLING_DB"):
         env["CLAUDE_CYCLING_DB"] = os.environ["CLAUDE_CYCLING_DB"]
     return ClaudeAgentOptions(

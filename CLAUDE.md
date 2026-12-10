@@ -120,6 +120,11 @@ withholding it would shrink the target on the day that costs the athlete most â€
 says which direction, withheld or applied in full, happened. And no target this server produces or
 files is below computed BMR â€” `suggest_targets` clamps, `confirm_targets` refuses.
 
+**Targets carry forward, except off a hard day.** A day with none of its own reads the last ones
+confirmed before it, marked `carried` and never stored. A rest-day target carries anywhere; one set
+for a training day, a big session, a race or a race eve carries only to its own day type. "The
+latest row" would hand a race day's calories to the rest day after it, and the total would look fine.
+
 **Personal facts live in data, never in a bundled skill.** Specific foods, habitual portions,
 preparation quirks are ingredient and meal rows and their notes. A skill ships to everyone.
 

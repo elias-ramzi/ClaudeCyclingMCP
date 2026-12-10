@@ -57,6 +57,8 @@ GOAL_STATUSES = ("active", "reached", "abandoned")
 INGREDIENT_STATES = ("raw", "cooked", "as_sold")
 SLOTS = ("breakfast", "lunch", "dinner", "snack")
 DAY_TYPES = ("rest", "training", "big_session", "race", "race_eve")
+#: Days a deficit is withheld on.
+NO_DEFICIT_DAY_TYPES = ("big_session", "race", "race_eve")
 TARGET_SOURCES = ("suggested", "confirmed", "overridden")
 
 #: Multiplies BMR to cover everything that is not training: work, walking,
@@ -1084,6 +1086,45 @@ def search_ingredients(
             "and near matches here are for finding a name, not for logging one."
         ),
     }
+
+
+#: How far back `recent_foods` looks. Two months follows the season: long enough
+#: that a week away does not empty the list, short enough that summer's salad is
+#: gone by winter.
+RECENT_FOODS_DAYS = 60
+
+
+def recent_foods(
+    until: str | None = None,
+    limit: int = 8,
+    athlete_id: int = DEFAULT_ATHLETE_ID,
+) -> dict:
+    """The foods logged most over the last weeks, each with the amount last eaten.
+
+    What an add screen offers before anything is typed. Entries that came from a
+    saved meal are left out: that meal is one tap already, and a daily breakfast
+    would otherwise fill the list with its own ingredients.
+    """
+    limit = _coerce_limit(limit)
+    last = _today(until)
+    # Clamped, or a date near date.min would overflow.
+    first = last - timedelta(days=min(RECENT_FOODS_DAYS, (last - date.min).days))
+    with open_db() as conn:
+        by_id = {row["id"]: row for row in _load_ingredients(conn, athlete_id)}
+        seen: dict[int, dict] = {}
+        for row in conn.execute(
+            "SELECT ingredient_id, grams FROM food_log WHERE athlete_id = ? "
+            "AND ingredient_id IS NOT NULL AND meal_name IS NULL "
+            "AND log_date BETWEEN ? AND ? ORDER BY log_date DESC, id DESC",
+            (athlete_id, first.isoformat(), last.isoformat()),
+        ):
+            # Newest first, so the first row seen for a food holds its last amount,
+            # and foods tied on count stay in most-recent order.
+            food = seen.setdefault(row["ingredient_id"], {"last_grams": row["grams"], "times": 0})
+            food["times"] += 1
+    ranked = sorted(seen.items(), key=lambda item: -item[1]["times"])
+    foods = [{**_ingredient_out(by_id[key]), **food} for key, food in ranked if key in by_id]
+    return {"since": first.isoformat(), "foods": foods[:limit]}
 
 
 # --------------------------------------------------------------------------
@@ -2410,6 +2451,58 @@ def _stored_targets(conn: sqlite3.Connection, athlete_id: int, day: str) -> dict
     return row
 
 
+#: What belongs to the stored row rather than to the figures, so a carried copy
+#: never passes for a row that exists on its own date.
+_ROW_ONLY_TARGET_KEYS = frozenset({"id", "rationale_json", "note", "created_at", "updated_at"})
+
+
+def _carried_targets(rows: list[dict], day: str, day_type: str) -> dict | None:
+    """The targets in effect on a day nobody confirmed any for, or None.
+
+    Targets are dated like FTP: an entry holds until the next one. The exception
+    is what makes this more than "the latest row": a target set for a training
+    day, a race or a race eve carries that day's exercise, or its withheld
+    deficit, and applied to the rest day after it is a surplus nobody chose. So a
+    rest-day target carries to any day, and any other only to a day of its own
+    type.
+
+    Read, never stored. `carried_from` names the day the figures were confirmed
+    for, so a reader can always tell them from ones confirmed for this date.
+
+    `rows` are the athlete's `daily_targets`, oldest first.
+    """
+    for row in reversed(rows):
+        if row["target_date"] < day and row["day_type"] in ("rest", day_type):
+            carried = {key: value for key, value in row.items() if key not in _ROW_ONLY_TARGET_KEYS}
+            return {
+                **carried,
+                "target_date": day,
+                "day_type": day_type,
+                "source": "carried",
+                "carried_from": row["target_date"],
+            }
+    return None
+
+
+def _targets_for(conn: sqlite3.Connection, athlete_id: int, day: str) -> dict | None:
+    """The targets a day is read against: its own, else the ones carried to it."""
+    stored = _stored_targets(conn, athlete_id, day)
+    if stored is not None:
+        return stored
+    earlier = [
+        _dict(row) or {}
+        for row in conn.execute(
+            "SELECT * FROM daily_targets WHERE athlete_id = ? AND target_date < ? "
+            "ORDER BY target_date",
+            (athlete_id, day),
+        )
+    ]
+    if not earlier:
+        return None
+    day_type = _day_type_and_training(conn, athlete_id, day)["day_type"]
+    return _carried_targets(earlier, day, day_type)
+
+
 def _day_summary(conn: sqlite3.Connection, athlete_id: int, day: str) -> dict:
     """The day's bilan, computed. Shared by every tool that ends with one.
 
@@ -2419,7 +2512,7 @@ def _day_summary(conn: sqlite3.Connection, athlete_id: int, day: str) -> dict:
     which is a subtraction, never a yes or a no.
     """
     entries = _day_entries(conn, athlete_id, day)
-    targets = _stored_targets(conn, athlete_id, day)
+    targets = _targets_for(conn, athlete_id, day)
 
     slots: list[dict] = []
     for slot in SLOTS:
@@ -2467,6 +2560,16 @@ def _day_summary(conn: sqlite3.Connection, athlete_id: int, day: str) -> dict:
         }
         summary["day_type"] = targets["day_type"]
         summary["target_source"] = targets["source"]
+        if targets["source"] == "carried":
+            summary["targets_note"] = (
+                f"No targets were confirmed for {day}; these are the ones confirmed for "
+                f"{targets['carried_from']}, carried forward."
+            )
+            if targets["day_type"] in NO_DEFICIT_DAY_TYPES:
+                summary["targets_note"] += (
+                    f" This is a {targets['day_type'].replace('_', ' ')} day, which is not a "
+                    f"deficit day: call suggest_targets(date='{day}') and confirm its own."
+                )
     else:
         summary["remaining"] = None
         summary["targets_note"] = (
@@ -2714,7 +2817,7 @@ def _suggest_one(
     # by exactly that much, and the response says so.
     rate = float(goal["rate_kg_per_week"] or 0.0) if goal else 0.0
     full_adjustment = rate * KCAL_PER_KG / 7.0
-    protected = training["day_type"] in ("big_session", "race", "race_eve")
+    protected = training["day_type"] in NO_DEFICIT_DAY_TYPES
     # Only a deficit is withheld. A surplus on a protected day is calories the
     # session needs, not calories saved — withholding it would make a gain
     # goal's target *smaller* on the day it most needs to be bigger.
@@ -2929,6 +3032,7 @@ class _RangeHistory:
 
         self._food_log: dict[str, list[dict]] = {}
         self._targets: dict[str, dict] = {}
+        self._target_rows: list[dict] = []
         if not with_log:
             return
         for row in conn.execute(
@@ -2938,11 +3042,14 @@ class _RangeHistory:
             record = _log_out(_dict(row) or {})
             self._food_log.setdefault(record["log_date"], []).append(record)
         for row in conn.execute(
-            "SELECT * FROM daily_targets WHERE athlete_id = ? AND target_date BETWEEN ? AND ?",
-            (athlete_id, first, last),
+            # No lower bound: a day with none of its own reads the last ones before it.
+            "SELECT * FROM daily_targets WHERE athlete_id = ? AND target_date <= ? "
+            "ORDER BY target_date",
+            (athlete_id, last),
         ):
             record = _dict(row) or {}
             record.pop("rationale_json", None)
+            self._target_rows.append(record)
             self._targets[record["target_date"]] = record
 
     def weight(self, on_date: str) -> dict | None:
@@ -2986,8 +3093,12 @@ class _RangeHistory:
         return self._food_log.get(day, [])
 
     def targets(self, day: str) -> dict | None:
+        """See `_targets_for`: the day's own, else the ones carried to it."""
         self._require_log()
-        return self._targets.get(day)
+        stored = self._targets.get(day)
+        if stored is not None or not self._target_rows:
+            return stored
+        return _carried_targets(self._target_rows, day, self.training(day)["day_type"])
 
     def _require_log(self) -> None:
         # An empty answer from a history that never loaded the log would read as

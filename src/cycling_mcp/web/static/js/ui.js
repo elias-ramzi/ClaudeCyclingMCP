@@ -13,7 +13,6 @@ export const slotPhrase = (slot) => (slot === "snack" ? "en collation" : `au ${s
 
 export const DAY_TYPES = {
   rest: "Repos",
-  easy: "Facile",
   training: "Entraînement",
   big_session: "Grosse séance",
   race_eve: "Veille de course",
@@ -83,24 +82,24 @@ export function mondayOf(iso) {
 }
 const longDate = new Intl.DateTimeFormat("fr-FR", { weekday: "long", day: "numeric", month: "long" });
 const shortDate = new Intl.DateTimeFormat("fr-FR", { weekday: "short", day: "numeric" });
+const titleDate = new Intl.DateTimeFormat("fr-FR", { weekday: "short", day: "numeric", month: "short" });
+/** "Aujourd'hui", "Hier", "Demain", else "Sam. 12 déc.", short enough for a phone's title. */
 export function dayTitle(iso) {
   const today = todayIso();
   if (iso === today) return "Aujourd'hui";
   if (iso === addDays(today, -1)) return "Hier";
   if (iso === addDays(today, 1)) return "Demain";
-  const text = longDate.format(parseIso(iso));
+  const text = titleDate.format(parseIso(iso));
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 export const shortDay = (iso) => shortDate.format(parseIso(iso));
-
-/** The slot a meal logged right now most likely belongs to. */
-export function slotForNow(date = new Date()) {
-  const h = date.getHours();
-  if (h < 11) return "breakfast";
-  if (h < 15) return "lunch";
-  if (h < 18) return "snack";
-  return "dinner";
-}
+const dayMonth = new Intl.DateTimeFormat("fr-FR", { day: "numeric", month: "short" });
+/** "8 déc." */
+export const dateLabel = (iso) => dayMonth.format(parseIso(iso));
+export const fullDate = (iso) => longDate.format(parseIso(iso));
+/** "7 – 13 décembre", "30 novembre – 6 décembre" */
+export const rangeLabel = (start, end) =>
+  new Intl.DateTimeFormat("fr-FR", { day: "numeric", month: "long" }).formatRange(parseIso(start), parseIso(end));
 
 // ---- DOM ------------------------------------------------------------------
 
@@ -120,6 +119,27 @@ export function el(tag, props = {}, ...children) {
   node.append(...children.flat().filter((c) => c != null && c !== false));
   return node;
 }
+
+/** An icon from the sprite in index.html. Decorative: the control carries the name. */
+export function icon(name) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  const use = document.createElementNS(ns, "use");
+  svg.setAttribute("class", "icon");
+  svg.setAttribute("aria-hidden", "true");
+  use.setAttribute("href", `#i-${name}`);
+  svg.append(use);
+  return svg;
+}
+
+/** Opens the weigh-in form, wherever a weight is shown. */
+export function weighButton() {
+  return el("button", { type: "button", command: "show-modal", commandfor: "weight-dialog" }, "Se peser");
+}
+
+/** A raw food says so, unless its own name already does: raw and cooked rice differ threefold. */
+export const foodName = (food) =>
+  food.state === "raw" && !/\bcrue?s?\b/i.test(food.name) ? `${food.name} (cru)` : food.name;
 
 export function slotSelect(id, selected) {
   return el(
@@ -144,6 +164,12 @@ export function toast(message, { undo } = {}) {
   box.replaceChildren(...children);
   if (!box.matches(":popover-open")) box.showPopover();
   hideToastLater(undo ? 6000 : 2600);
+}
+
+/** A dialog opening covers the toast, and makes its button unreachable. Ctrl+Z still works once it closes. */
+export function hideToast() {
+  const box = document.getElementById("toast");
+  if (box.matches(":popover-open")) box.hidePopover();
 }
 
 function hideToastLater(ms) {
@@ -240,7 +266,15 @@ export function openForm({ title, fields, submitLabel = "Enregistrer", danger, o
       el("button", {
         type: "button",
         class: "danger",
-        onclick: async () => {
+        onclick: async (event) => {
+          // Two steps in place of a browser confirm(): the button says what the
+          // second press will do, and the dialog's Annuler is the way out.
+          const button = event.currentTarget;
+          if (danger.confirm && !button.dataset.armed) {
+            button.dataset.armed = "true";
+            button.textContent = danger.confirm;
+            return;
+          }
           const result = await danger.onClick();
           if (result?.ok === false) error.textContent = result.error;
           else dialog.close();
@@ -277,7 +311,7 @@ export function field(label, input, { hint, error } = {}) {
   if (error) {
     const errorId = `${id}-error`;
     input.dataset.error = errorId;
-    children.push(el("span", { class: "error-msg", id: errorId }, `Erreur : ${error}`));
+    children.push(el("span", { class: "error-msg", id: errorId }, error));
   }
   return el("div", { class: "field" }, children);
 }

@@ -14,12 +14,25 @@ claude-cycling-web --lan        # the home network too, behind a token (URL + QR
 
 | View | |
 |---|---|
-| **Jour** | What is left today (kcal, protein, fibre) against the day's targets, and every entry by meal slot, editable. If the day has no targets yet, it computes them (`suggest_targets`) and shows the working before you confirm. |
-| **Ajouter** | Search the food base and log a quantity, with a live preview of what remains after it; log a saved meal in one tap — to its own slot when it has one, which the button names — or adjust its quantities or slot first; or log a free estimate for food outside the base (flagged as approximate, never priced). |
-| **Estimer** | Build a plate, line by line. The server totals it (`estimate_items`) and shows *reste → ce repas → après*. Log it, save it as a meal, or hand it to the coach. Saved meals are listed by how well they fit what remains. |
-| **Semaine** | The weekly averages against target (days with nothing logged are left out, not counted as zero), day by day, the weight trend and the active goal. |
+| **Jour** | What is left today (kcal, protein, fibre) and the four meals. Each meal has a **+** that opens the add panel already set to that meal; an empty meal offers the saved meal you keep for it, in one tap. Tap an entry to change or delete it, or a logged meal's name to move or delete it whole. |
+| **Semaine** | The daily averages against target (days with nothing logged are left out, not counted as zero), each day's calories against its target, the weight and its trend. |
 | **Aliments** | The food base and saved meals: add, edit, delete. A food that a logged day or a saved meal uses cannot be deleted, and the refusal says so. |
-| **Coach** | A chat on every screen: "what can I eat tonight?", "I had a croissant", "plan my dinner". It follows the [nutrition skill](../.claude/skills/nutrition/SKILL.md) and calls the tools itself, so what it logs shows up on the page. |
+| **Coach** | A chat from every screen: "what can I eat tonight?", "I had a croissant", "plan my dinner". It follows the [nutrition skill](../.claude/skills/nutrition/SKILL.md) and calls the tools itself, so what it logs shows up on the page. |
+
+**The add panel** lists saved meals, the foods you log most (with the amount you last ate) and the
+rest of the base, with one search over all of it. Picking something puts it on the plate, where you
+adjust the grams and see what would remain; nothing is logged until the button at the bottom. So
+previewing a dinner and logging one are the same gesture. Food outside the base goes in as a free
+estimate (marked ≈, never priced) or becomes a new food on the spot. Several foods together can be
+kept as a saved meal. From the keyboard: type, Enter to take the first result, the grams, Enter,
+then Enter on the empty search to log.
+
+**Targets hold until you change them.** A day with none of its own is read against the last ones
+confirmed before it, and the card says which day they date from. A target set for a training day, a
+big session or a race carries only to days of the same type, never to the rest day after it. On a
+big session, a race or a race eve, the page says that the usual targets do not count the effort and
+offers to adapt them. The rule lives in `nutrition.day_summary`, so the coach, the week and the MCP
+server read the same targets.
 
 **Every log can be undone.** The toast after a log says which meal it went to and carries
 *Annuler*; Ctrl+Z (⌘Z) does the same outside a text field. It deletes exactly the entries that log
